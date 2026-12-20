@@ -10,6 +10,10 @@
 
 **qt-dlp** es un único archivo Python (PyQt6) que se integra con tu escritorio Qt/KDE: usa el tema, los iconos y la fuente del sistema, sin hojas de estilo propias. Está pensada como alternativa Qt, sin Flatpak ni dependencias de .NET, a aplicaciones GTK como Parabolic. No necesita entorno virtual: solo PyQt6, yt-dlp y ffmpeg instalados desde los repositorios de tu distribución.
 
+<p align="center">
+  <img src="img/captura-de-pantalla.png" alt="interfaz de qt-dlp">
+</p>
+
 ## Características
 
 - **Lista de descargas con perfiles por enlace.** Pega una o varias URLs, elige un perfil y pulsa *Añadir*. Cada fila recuerda su perfil, así que puedes mezclar en la misma lista un vídeo en 1080p, un MP3 y un álbum, y descargarlos cuando quieras.
