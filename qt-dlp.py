@@ -1,1190 +1,792 @@
 #!/usr/bin/env python3
-import sys
-import subprocess
+"""qt-dlp: interfaz Qt para yt-dlp.
+
+Dependencias: PyQt6, yt-dlp y ffmpeg (en Arch: python-pyqt6 yt-dlp ffmpeg)
+Opcional: libnotify (notify-send) para avisar al terminar una descarga.
+"""
 import json
-from PyQt6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QLineEdit, QPushButton,
-    QHBoxLayout, QVBoxLayout, QLabel, QButtonGroup, QFrame,
-    QScrollArea, QGroupBox, QMessageBox,
-    QDialog, QVBoxLayout, QComboBox, QDialogButtonBox, QRadioButton,
-)
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSettings
-from PyQt6.QtGui import QFont, QPalette, QColor, QAction, QIcon
+import re
+import shlex
+import shutil
+import sys
+from collections import deque
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
-# ==================== CONFIGURACIÓN ====================
-class AppConfig:
+from PyQt6.QtCore import (QObject, QProcess, QSettings, QStandardPaths, Qt,
+                          QTimer, QUrl, pyqtSignal)
+from PyQt6.QtGui import QDesktopServices, QFontDatabase, QIcon
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
+                             QDialogButtonBox, QFileDialog, QFormLayout,
+                             QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+                             QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
+                             QProgressBar,
+                             QPushButton, QSpinBox, QToolButton,
+                             QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+
+ICON = Path(__file__).resolve().parent / "img" / "qt-dlp.png"
+ROLE = Qt.ItemDataRole.UserRole
+
+BROWSERS = ["firefox", "chrome", "chromium", "edge", "brave", "opera",
+            "vivaldi", "librewolf", "none"]
+PRESETS = [
+    ("Mejor calidad", ["-f", "bv*+ba/b"]),
+    ("1080p", ["-f", "bv*[height<=1080]+ba/b[height<=1080]"]),
+    ("720p", ["-f", "bv*[height<=720]+ba/b[height<=720]"]),
+    ("480p", ["-f", "bv*[height<=480]+ba/b[height<=480]"]),
+    ("Audio MP3", ["-x", "--audio-format", "mp3"]),
+    ("Audio Opus", ["-x", "--audio-format", "opus"]),
+    ("Audio M4A", ["-x", "--audio-format", "m4a"]),
+]
+ALBUM_NAME = "Álbum MP3 (YouTube Music)"
+ALBUM_ARGS = ["-x", "--audio-format", "mp3", "--audio-quality", "0",
+              "--embed-thumbnail", "--embed-metadata"]
+ALBUM_TEMPLATE = "%(playlist_title)s/%(playlist_index)02d - %(title)s.%(ext)s"
+ALBUM_ID = re.compile(r"OLAK5uy_[\w-]+")
+CHECKS = [
+    ("ask_dest", "Preguntar la carpeta en cada descarga"),
+    ("embed_metadata", "Incrustar metadatos"),
+    ("embed_thumbnail", "Incrustar miniatura"),
+    ("embed_subs", "Incrustar subtítulos (es, en)"),
+    ("sponsorblock", "Quitar patrocinios (SponsorBlock)"),
+    ("playlists", "Descargar listas de reproducción completas"),
+]
+AGE_HINTS = ("confirm your age", "age-restricted", "age verification")
+PREFIX = "QTDLP|"
+PROGRESS_TEMPLATE = ("download:" + PREFIX + "%(progress.downloaded_bytes)s|"
+                     "%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|"
+                     "%(progress.speed)s|%(progress.eta)s")
+
+
+def human_size(n):
+    for unit in ("B", "KiB", "MiB"):
+        if n < 1024:
+            return f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.2f} GiB"
+
+
+def num(text):
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def album_url(token):
+    """URL canónica de la lista del álbum (pistas de estudio) o None si no hay lista."""
+    if ALBUM_ID.fullmatch(token):
+        return f"https://music.youtube.com/playlist?list={token}"
+    ids = parse_qs(urlparse(token).query).get("list")
+    return f"https://music.youtube.com/playlist?list={ids[0]}" if ids else None
+
+
+class Config:
     def __init__(self):
-        self.settings = QSettings("qt-dlp", "Config")
-    
-    def get_preferred_browser(self):
-        return self.settings.value("preferred_browser", "firefox", type=str)
-    
-    def set_preferred_browser(self, browser):
-        self.settings.setValue("preferred_browser", browser)
-    
-    def get_formats_layout(self):
-        """Diseño de formatos: 'single_column', 'two_columns'"""
-        return self.settings.value("formats_layout", "two_columns", type=str)
-    
-    def set_formats_layout(self, layout):
-        self.settings.setValue("formats_layout", layout)
+        self.s = QSettings("qt-dlp", "Config")
+        desktop = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.DesktopLocation)
+        downloads = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.DownloadLocation)
+        self.defaults = {
+            "preferred_browser": "firefox", "max_parallel": 2, "ask_dest": False,
+            "embed_metadata": True, "embed_thumbnail": False,
+            "embed_subs": False, "sponsorblock": False, "playlists": False,
+            "template": "%(title)s [%(id)s].%(ext)s", "extra": "",
+            "dest": desktop, "temp": downloads,
+        }
 
-# ==================== HILOS ====================
-class DownloadThread(QThread):
-    progress = pyqtSignal(str)
-    finished = pyqtSignal()
-    error = pyqtSignal(str)
-    retry_with_cookies = pyqtSignal()
+    def get(self, key):
+        default = self.defaults[key]
+        return self.s.value(key, default, type=type(default))
 
-    def __init__(self, url, format_spec=None, use_cookies=False, browser="firefox"):
+    def set(self, key, value):
+        self.s.setValue(key, value)
+
+
+class Job(QObject):
+    """Una descarga = un proceso yt-dlp."""
+    changed = pyqtSignal(object)
+    done = pyqtSignal(object)
+
+    def __init__(self, url, fmt_args, dest, cfg, album=False, profile=""):
         super().__init__()
-        self.url = url
-        self.format_spec = format_spec
-        self.use_cookies = use_cookies
-        self.browser = browser
-        self._terminated = False
+        self.url, self.fmt_args, self.dest, self.cfg = url, fmt_args, dest, cfg
+        self.album, self.profile = album, profile
+        self.proc, self.gen = None, 0
+        self.reset()
 
-    def run(self):
-        try:
-            # Construir comando base
-            if self.format_spec:
-                cmd = ["yt-dlp", "-f", self.format_spec, self.url]
+    def reset(self):
+        self.title, self.state = self.url, "Pendiente"
+        self.percent, self.speed, self.eta = 0.0, "", ""
+        self.use_cookies = self.cancelled = self.paused = False
+        self.filepath, self.last_lines, self.buf, self.item_info = None, [], "", ""
+        self.errors, self.item_total, self.log = [], 0, deque(maxlen=500)
+
+    @property
+    def failed(self):
+        return self.state.startswith(("Error", "Terminada con errores"))
+
+    def running(self):
+        return (self.proc is not None
+                and self.proc.state() != QProcess.ProcessState.NotRunning)
+
+    def build_args(self):
+        c = self.cfg
+        playlist = self.album or c.get("playlists")
+        template = ALBUM_TEMPLATE if self.album else c.get("template")
+        a = (["--ignore-config"] if self.album else []) + [
+             "--newline", "--progress-template", PROGRESS_TEMPLATE,
+             "--yes-playlist" if playlist else "--no-playlist",
+             "-P", self.dest, "-o", template] + self.fmt_args
+        temp = c.get("temp")
+        if temp and Path(temp).resolve() != Path(self.dest).resolve():
+            a += ["-P", "temp:" + temp]  # parciales aquí; el final se mueve a dest
+        if c.get("embed_metadata"):
+            a.append("--embed-metadata")
+        if c.get("embed_thumbnail"):
+            a.append("--embed-thumbnail")
+        if c.get("embed_subs"):
+            a += ["--embed-subs", "--sub-langs", "es.*,en.*"]
+        if c.get("sponsorblock"):
+            a += ["--sponsorblock-remove", "sponsor"]
+        if self.use_cookies:
+            a += ["--cookies-from-browser", c.get("preferred_browser")]
+        a += shlex.split(c.get("extra"))
+        return a + [self.url]
+
+    def start(self):
+        if self.proc:
+            self.proc.deleteLater()
+        self.gen += 1
+        self.cancelled, self.paused, self.last_lines, self.buf = False, False, [], ""
+        self.state = "Iniciando…"
+        temp = self.cfg.get("temp")
+        if temp:
+            try:
+                Path(temp).mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+        self.proc = QProcess(self)
+        self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.proc.readyReadStandardOutput.connect(self.on_output)
+        self.proc.errorOccurred.connect(self.on_error)
+        self.proc.finished.connect(self.on_finished)
+        args = self.build_args()
+        self.log.append("$ yt-dlp " + shlex.join(args))
+        self.proc.start("yt-dlp", args)
+        self.changed.emit(self)
+
+    def on_output(self):
+        self.buf += bytes(self.proc.readAllStandardOutput()).decode("utf-8", "replace")
+        *lines, self.buf = self.buf.replace("\r", "\n").split("\n")
+        for line in lines:
+            if line.strip():
+                self.parse(line.strip())
+        self.changed.emit(self)
+
+    def parse(self, line):
+        if line.startswith(PREFIX):
+            _, done, total, est, speed, eta = (line.split("|") + [""] * 5)[:6]
+            tot, got = num(total) or num(est), num(done)
+            if tot and got is not None:
+                self.percent = min(100.0, got / tot * 100)
+            sp, e = num(speed), num(eta)
+            self.speed = f"{human_size(sp)}/s" if sp else ""
+            self.eta = f"{int(e) // 60}:{int(e) % 60:02d}" if e is not None else ""
+            if not (self.paused or self.cancelled):
+                self.state = f"Descargando {self.item_info}".strip()
+            return
+        self.last_lines = (self.last_lines + [line])[-6:]
+        self.log.append(line)
+        if line.startswith("ERROR"):
+            self.errors.append(line)
+        item = re.match(r"\[download\] Downloading item (\d+) of (\d+)", line)
+        if item:
+            self.item_info = f"{item.group(1)}/{item.group(2)}"
+            self.item_total = int(item.group(2))
+        elif line.startswith("[download] Destination:"):
+            self.filepath = line.split(":", 1)[1].strip()
+            self.title = re.sub(r"\.f[\w-]+$", "", Path(self.filepath).stem)
+        elif line.startswith("[Merger]") and '"' in line:
+            self.filepath = line.split('"')[1]
+            self.state = "Procesando"
+        elif line.startswith("[MoveFiles]"):
+            moved = re.search(r'Moving file "(.*)" to "(.*)"', line)
+            if moved:
+                self.filepath = moved.group(2)
+        elif line.startswith(("[ExtractAudio]", "[EmbedThumbnail]", "[Metadata]",
+                              "[EmbedSubtitle]", "[Merger]")):
+            self.state = "Procesando"
+
+    def on_error(self, err):
+        if err == QProcess.ProcessError.FailedToStart:
+            self.state = "Error: no se pudo ejecutar yt-dlp"
+            self.changed.emit(self)
+            self.done.emit(self)
+
+    def on_finished(self, code, _status):
+        text = " ".join(self.last_lines).lower()
+        if code == 0:
+            self.state, self.percent, self.speed, self.eta = "Completado", 100.0, "", ""
+        elif self.paused:
+            self.state, self.speed, self.eta = "Pausado", "", ""
+        elif self.cancelled:
+            self.state, self.speed, self.eta = "Cancelado", "", ""
+        elif (not self.use_cookies and self.cfg.get("preferred_browser") != "none"
+              and any(h in text for h in AGE_HINTS)):
+            self.use_cookies = True  # restricción de edad: reintento con cookies
+            self.start()
+            return
+        else:
+            n = len(self.errors)
+            if self.item_total and n < self.item_total:
+                # lista con alguna pista fallida (p. ej. no disponible en tu país)
+                self.state = "Terminada con errores" + (f" ({n})" if n else "")
             else:
-                cmd = ["yt-dlp", self.url]
-            
-            # Añadir cookies si se requieren
-            if self.use_cookies and self.browser != "none":
-                cmd.insert(1, "--cookies-from-browser")
-                cmd.insert(2, self.browser)
-            
-            process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-                encoding='utf-8',
-                errors='replace'
-            )
-            
-            output_lines = []
-            for line in process.stdout:
-                if self._terminated:
-                    process.terminate()
-                    self.error.emit("Descarga cancelada")
-                    return
-                if line.strip():
-                    self.progress.emit(line.strip())
-                    output_lines.append(line.strip())
-            
-            process.wait()
-            
-            # Verificar si hubo errores
-            if process.returncode != 0:
-                error_output = "\n".join(output_lines[-5:])
-                
-                # Determinar el tipo de error
-                error_lower = error_output.lower()
-                
-                # Verificar restricción de edad
-                age_indicators = [
-                    "sign in to confirm your age",
-                    "age verification",
-                    "age-restricted",
-                    "confirm your age",
-                    "this video may be inappropriate",
-                    "restricted",
-                    "age check"
-                ]
-                
-                has_age_restriction = any(indicator in error_lower for indicator in age_indicators)
-                
-                if has_age_restriction and not self.use_cookies:
-                    # Contenido con restricción de edad sin cookies
-                    self.retry_with_cookies.emit()
-                else:
-                    # Otro tipo de error
-                    self.error.emit(f"Error en la descarga: {error_output}")
-            else:
-                self.finished.emit()
-                
-        except Exception as e:
-            self.error.emit(str(e))
+                msg = (self.errors or self.last_lines or [f"código {code}"])[-1]
+                self.state = "Error: " + msg[:120]
+        self.changed.emit(self)
+        self.done.emit(self)
 
     def cancel(self):
-        self._terminated = True
+        self.cancelled = True
+        if self.running():
+            self.state = "Cancelando…"
+            self.proc.terminate()
+            self._kill_later()
+            self.changed.emit(self)
+        elif self.state in ("En cola", "Pausado"):
+            self.state = "Cancelado"
+            self.changed.emit(self)
 
-class FormatsThread(QThread):
-    formats_ready = pyqtSignal(dict)
-    error = pyqtSignal(str)
+    def pause(self):
+        """Pausar = parar el proceso conservando el .part; al reanudar continúa."""
+        if self.cancelled:
+            return
+        if self.running():
+            if self.state == "Procesando":
+                return  # no interrumpir la fusión/conversión
+            self.paused = True
+            self.state = "Pausando…"
+            self.proc.terminate()
+            self._kill_later()
+            self.changed.emit(self)
+        elif self.state == "En cola":
+            self.state = "Pausado"
+            self.changed.emit(self)
 
-    def __init__(self, url, use_cookies=False, browser="firefox"):
-        super().__init__()
-        self.url = url
-        self.use_cookies = use_cookies
-        self.browser = browser
+    def resume(self):
+        if self.state == "Pausado":
+            self.state = "En cola"
+            self.changed.emit(self)
 
-    def run(self):
-        try:
-            # Estrategia: intentar primero sin cookies, luego con cookies si falla
-            result = None
-            
-            # Primero intentar sin cookies (más rápido y privado)
-            cmd = ["yt-dlp", "--dump-single-json", self.url]
-            
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding='utf-8',
-                errors='replace',
-                timeout=30
-            )
-            
-            # Si falla y el error indica restricción de edad, intentar con cookies
-            if result.returncode != 0:
-                error_lower = result.stderr.lower()
-                age_indicators = [
-                    "sign in to confirm your age",
-                    "age verification",
-                    "age-restricted",
-                    "confirm your age",
-                    "this video may be inappropriate"
-                ]
-                
-                has_age_restriction = any(indicator in error_lower for indicator in age_indicators)
-                
-                if has_age_restriction and self.browser != "none":
-                    # Reintentar con cookies
-                    retry_cmd = ["yt-dlp", "--dump-single-json", "--cookies-from-browser", self.browser, self.url]
-                    
-                    result = subprocess.run(
-                        retry_cmd,
-                        capture_output=True,
-                        text=True,
-                        encoding='utf-8',
-                        errors='replace',
-                        timeout=30
-                    )
-            
-            if result.returncode == 0:
-                info = json.loads(result.stdout)
-                formats = self.process_formats(info)
-                self.formats_ready.emit(formats)
-            else:
-                self.error.emit(f"Error obteniendo formatos: {result.stderr[:200]}...")
-                        
-        except subprocess.TimeoutExpired:
-            self.error.emit("Tiempo de espera agotado")
-        except Exception as e:
-            self.error.emit(f"Error: {str(e)}")
+    def _kill_later(self):
+        """Si no obedece a SIGTERM en 3 s, SIGKILL, pero solo a ESE proceso."""
+        gen = self.gen
+        QTimer.singleShot(3000, lambda: self._kill(gen))
 
-    def process_formats(self, info):
-        """Procesa los formatos obtenidos de yt-dlp"""
-        title = info.get("title", "Contenido sin título")
-        age_limit = info.get("age_limit", 0)  # 0 = sin restricción
-        requires_cookies = age_limit > 0
-        
-        formats = {
-            "title": title,
-            "age_limit": age_limit,
-            "requires_cookies": requires_cookies,
-            "video": [],
-            "audio": []
-        }
-        
-        for f in info.get("formats", []):
-            fmt_id = f.get("format_id", "N/A")
-            ext = f.get("ext", "")
-            quality = f.get("height", "")
-            fps = f.get("fps", "")
-            vcodec = f.get("vcodec", "none")
-            acodec = f.get("acodec", "none")
-            filesize = f.get("filesize", f.get("filesize_approx", 0))
-            
-            if filesize:
-                size_mb = filesize / (1024*1024)
-                if size_mb < 1024:
-                    size_str = f"{size_mb:.1f} MB"
-                else:
-                    size_str = f"{size_mb/1024:.1f} GB"
-            else:
-                size_str = "Tamaño estimado"
-            
-            # Solo formatos separados
-            if vcodec != "none" and acodec == "none":
-                desc_parts = []
-                if quality:
-                    desc_parts.append(f"{quality}p")
-                if fps and fps > 0:
-                    desc_parts.append(f"{int(fps)}fps")
-                if ext:
-                    desc_parts.append(f".{ext}")
-                if vcodec != "none" and vcodec != "av01":
-                    codec_short = vcodec.split('.')[0][:10]
-                    desc_parts.append(codec_short)
-                
-                desc = " ".join(desc_parts)
-                formats["video"].append({
-                    "id": fmt_id,
-                    "desc": f"🎥 {desc}\n   📊 {size_str}",
-                    "quality": quality or 0,
-                    "type": "video",
-                    "size_str": size_str
-                })
-                
-            elif vcodec == "none" and acodec != "none":
-                bitrate = f.get("abr", 0)
-                codec_short = acodec.split('.')[0][:10] if acodec != "none" else ""
-                desc = f"🔊 {bitrate}kbps .{ext} {codec_short}\n   📊 {size_str}"
-                formats["audio"].append({
-                    "id": fmt_id,
-                    "desc": desc,
-                    "quality": bitrate,
-                    "type": "audio",
-                    "size_str": size_str
-                })
-        
-        # Ordenar y limitar a las mejores calidades
-        formats["video"].sort(key=lambda x: x["quality"], reverse=True)
-        formats["audio"].sort(key=lambda x: x["quality"], reverse=True)
-        
-        # Mostrar solo las 10 mejores calidades de cada tipo
-        formats["video"] = formats["video"][:10]
-        formats["audio"] = formats["audio"][:5]
-        
-        return formats
+    def _kill(self, gen):
+        if gen == self.gen and self.running():
+            self.proc.kill()
 
-# ==================== DIÁLOGO DE CONFIGURACIÓN ====================
+
 class SettingsDialog(QDialog):
-    def __init__(self, config, parent=None):
+    def __init__(self, cfg, parent=None):
         super().__init__(parent)
-        self.config = config
-        self.setWindowTitle("Configuración de qt-dlp")
-        self.setMinimumWidth(450)
-        self.init_ui()
-        
-    def init_ui(self):
-        layout = QVBoxLayout()
-        
-        # Navegador para cookies
-        browser_group = QGroupBox("Navegador para cookies")
-        browser_layout = QVBoxLayout()
-        
-        self.browser_combo = QComboBox()
-        self.browser_combo.addItems([
-            "firefox", "chrome", "chromium", "edge", "brave", 
-            "opera", "vivaldi", "librewolf", "tor", "none"
-        ])
-        self.browser_combo.setCurrentText(self.config.get_preferred_browser())
-        browser_layout.addWidget(self.browser_combo)
-        
-        browser_note = QLabel(
-            "Selecciona el navegador del que obtener las cookies.\n"
-            "La app primero intentará sin cookies. Si falla por restricción de edad,\n"
-            "usará cookies de este navegador. 'none' = nunca usar cookies."
-        )
-        browser_note.setStyleSheet("color: #888; font-size: 9px;")
-        browser_note.setWordWrap(True)
-        browser_layout.addWidget(browser_note)
-        
-        browser_group.setLayout(browser_layout)
-        layout.addWidget(browser_group)
-        
-        # Diseño de formatos
-        layout_group = QGroupBox("Diseño de la interfaz")
-        layout_layout = QVBoxLayout()
-        
-        self.layout_single = QRadioButton("📋 Lista única (todos los formatos en una columna)")
-        self.layout_two = QRadioButton("📊 Dos columnas (vídeo a la izquierda, audio a la derecha)")
-        
-        # Agrupar para que sean excluyentes
-        self.layout_button_group = QButtonGroup()
-        self.layout_button_group.addButton(self.layout_single)
-        self.layout_button_group.addButton(self.layout_two)
-        
-        current_layout = self.config.get_formats_layout()
-        if current_layout == "single_column":
-            self.layout_single.setChecked(True)
-        else:
-            self.layout_two.setChecked(True)
-        
-        layout_layout.addWidget(self.layout_single)
-        layout_layout.addWidget(self.layout_two)
-        layout_group.setLayout(layout_layout)
-        layout.addWidget(layout_group)
-        
-        # Botones
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.cfg = cfg
+        self.setWindowTitle("Configuración")
+        self.setMinimumWidth(460)
+        form = QFormLayout(self)
+
+        self.browser = QComboBox()
+        self.browser.addItems(BROWSERS)
+        self.browser.setCurrentText(cfg.get("preferred_browser"))
+        self.browser.setToolTip("Solo se usa si el vídeo tiene restricción de edad. "
+                                "'none' = nunca usar cookies.")
+        form.addRow("Navegador para cookies:", self.browser)
+
+        self.parallel = QSpinBox()
+        self.parallel.setRange(1, 8)
+        self.parallel.setValue(cfg.get("max_parallel"))
+        form.addRow("Descargas simultáneas:", self.parallel)
+
+        self.checks = {}
+        for key, label in CHECKS:
+            box = QCheckBox(label)
+            box.setChecked(cfg.get(key))
+            self.checks[key] = box
+            form.addRow(box)
+
+        self.template = QLineEdit(cfg.get("template"))
+        form.addRow("Plantilla de nombre:", self.template)
+        self.extra = QLineEdit(cfg.get("extra"))
+        self.extra.setPlaceholderText("p. ej. --limit-rate 2M")
+        form.addRow("Argumentos extra de yt-dlp:", self.extra)
+
+        self.temp = QLineEdit(cfg.get("temp"))
+        self.temp.setPlaceholderText("vacío = descargar directamente en el destino")
+        self.temp.setToolTip("Aquí van los archivos parciales (.part) y el procesado; "
+                             "al terminar, el archivo final se mueve al destino.")
+        browse = QPushButton(QIcon.fromTheme("folder-open"), "")
+        browse.clicked.connect(self.browse_temp)
+        temp_row = QHBoxLayout()
+        temp_row.addWidget(self.temp, 1)
+        temp_row.addWidget(browse)
+        form.addRow("Carpeta temporal:", temp_row)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                                   | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.save)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    def browse_temp(self):
+        path = QFileDialog.getExistingDirectory(self, "Carpeta temporal", self.temp.text())
+        if path:
+            self.temp.setText(path)
+
+    def save(self):
+        self.cfg.set("preferred_browser", self.browser.currentText())
+        self.cfg.set("max_parallel", self.parallel.value())
+        for key, box in self.checks.items():
+            self.cfg.set(key, box.isChecked())
+        self.cfg.set("template", self.template.text().strip() or self.cfg.defaults["template"])
+        self.cfg.set("extra", self.extra.text().strip())
+        self.cfg.set("temp", self.temp.text().strip())
+        self.accept()
+
+
+class FormatsDialog(QDialog):
+    """Tabla de formatos para elegir a mano (incluye los combinados)."""
+
+    def __init__(self, url, cfg, parent=None):
+        super().__init__(parent)
+        self.url, self.cfg = url, cfg
+        self.format_spec, self.use_cookies, self.proc = None, False, None
+        self.setWindowTitle("Formatos disponibles")
+        self.resize(840, 480)
+        lay = QVBoxLayout(self)
+        self.info = QLabel("Obteniendo formatos…")
+        self.info.setWordWrap(True)
+        lay.addWidget(self.info)
+
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["ID", "Ext", "Resolución", "FPS", "Vídeo",
+                                   "Audio", "Tamaño", "Notas"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setSelectionMode(QTreeWidget.SelectionMode.ExtendedSelection)
+        lay.addWidget(self.tree, 1)
+        lay.addWidget(QLabel("Elige un formato, o uno de vídeo y otro de audio "
+                             "(Ctrl+clic) para combinarlos."))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                                   | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
-        
-        self.setLayout(layout)
-    
-    def accept(self):
-        # Guardar configuración
-        self.config.set_preferred_browser(self.browser_combo.currentText())
-        
-        if self.layout_single.isChecked():
-            self.config.set_formats_layout("single_column")
-        else:
-            self.config.set_formats_layout("two_columns")
-        
-        super().accept()
+        lay.addWidget(buttons)
 
-# ==================== VENTANA PRINCIPAL ====================
-class QtDLP(QMainWindow):
+        if url:
+            self.fetch()
+        else:
+            self.info.setText("Escribe primero una URL en la ventana principal.")
+
+    def fetch(self):
+        args = ["--dump-single-json", "--no-playlist"]
+        if self.use_cookies:
+            args += ["--cookies-from-browser", self.cfg.get("preferred_browser")]
+        self.proc = QProcess(self)
+        self.proc.finished.connect(self.on_fetched)
+        self.proc.errorOccurred.connect(
+            lambda _e: self.info.setText("No se pudo ejecutar yt-dlp."))
+        self.proc.start("yt-dlp", args + [self.url])
+
+    def on_fetched(self, code, _status):
+        out = bytes(self.proc.readAllStandardOutput()).decode("utf-8", "replace")
+        err = bytes(self.proc.readAllStandardError()).decode("utf-8", "replace")
+        if code != 0:
+            if (not self.use_cookies and self.cfg.get("preferred_browser") != "none"
+                    and any(h in err.lower() for h in AGE_HINTS)):
+                self.use_cookies = True
+                self.fetch()
+                return
+            self.info.setText("Error: " + (err.strip().splitlines() or ["desconocido"])[-1][:300])
+            return
+        info = json.loads(out)
+        self.info.setText(info.get("title", self.url))
+        formats = sorted(info.get("formats", []),
+                         key=lambda f: (f.get("height") or 0, f.get("tbr") or 0),
+                         reverse=True)
+        short = lambda c: "—" if c == "none" else (c or "?").split(".")[0]
+        for f in formats:
+            v, a = f.get("vcodec"), f.get("acodec")
+            if (v == "none" and a == "none") or f.get("ext") == "mhtml":
+                continue
+            kind = "audio" if v == "none" else "video" if a == "none" else "both"
+            size = f.get("filesize") or f.get("filesize_approx")
+            res = f.get("resolution") or (f"{f['height']}p" if f.get("height") else "—")
+            item = QTreeWidgetItem([
+                f["format_id"], f.get("ext", ""), res,
+                str(int(f["fps"])) if f.get("fps") else "", short(v), short(a),
+                human_size(size) if size else "?", f.get("format_note") or ""])
+            item.setData(0, ROLE, (f["format_id"], kind))
+            self.tree.addTopLevelItem(item)
+        for col in range(7):
+            self.tree.resizeColumnToContents(col)
+
+    def accept(self):
+        sel = sorted((i.data(0, ROLE) for i in self.tree.selectedItems()),
+                     key=lambda t: t[1] == "audio")
+        kinds = [k for _, k in sel]
+        if len(sel) == 1 or kinds == ["video", "audio"]:
+            self.format_spec = "+".join(i for i, _ in sel)
+            super().accept()
+        else:
+            self.info.setText("Elige un solo formato, o uno de vídeo y uno de audio.")
+
+
+class LogDialog(QDialog):
+    """Salida completa de yt-dlp para una descarga (útil para diagnosticar errores)."""
+
+    def __init__(self, job, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Registro de yt-dlp")
+        self.resize(780, 420)
+        lay = QVBoxLayout(self)
+        view = QPlainTextEdit()
+        view.setReadOnly(True)
+        view.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        view.setPlainText("\n".join(job.log) or "(todavía no hay salida)")
+        lay.addWidget(view)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+
+
+class RowActions(QWidget):
+    """Botones de una descarga: descargar, pausar/reanudar, cancelar y eliminar."""
+
+    def __init__(self, window, job):
+        super().__init__()
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(2, 0, 2, 0)
+        lay.setSpacing(2)
+
+        def tool(icon, tip, slot):
+            btn = QToolButton()
+            btn.setIcon(QIcon.fromTheme(icon))
+            btn.setToolTip(tip)
+            btn.setAutoRaise(True)
+            btn.clicked.connect(slot)
+            lay.addWidget(btn)
+            return btn
+
+        self.download = tool("download", "Descargar", lambda: window.start_jobs([job]))
+        self.pause = tool("media-playback-pause", "Pausar", lambda: window.toggle_pause(job))
+        self.cancel = tool("process-stop", "Cancelar", lambda: job.cancel())
+        self.remove = tool("edit-delete", "Eliminar de la lista", lambda: window.remove(job))
+
+    def sync(self, job):
+        busy = job.running() or job.state == "En cola"
+        paused = job.state == "Pausado"
+        transitional = job.state in ("Procesando", "Pausando…", "Cancelando…")
+        self.download.setEnabled(not busy and not paused)
+        self.pause.setEnabled(paused or (busy and not transitional))
+        self.pause.setIcon(QIcon.fromTheme(
+            "media-playback-start" if paused else "media-playback-pause"))
+        self.pause.setToolTip("Reanudar" if paused else "Pausar")
+        self.cancel.setEnabled((busy or paused) and job.state != "Cancelando…")
+
+
+class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
+        self.cfg = Config()
+        self.jobs, self.items = [], {}
+        self.custom_idx, self.closing = None, False
         self.setWindowTitle("qt-dlp")
-        # Reducir el tamaño mínimo inicial
-        self.setMinimumSize(800, 400)  # Reducido de 1000x760
-        self.setWindowIcon(QIcon("img/qt-dlp.png"))
-        
-        # Variables
-        self.config = AppConfig()
-        self.download_thread = None
-        self.formats_thread = None
-        self.current_download_url = None
-        self.current_format_spec = None
-        self.current_theme = "dark"
-        self.formats_loaded = False
-        self.video_buttons = []
-        self.audio_buttons = []
-        self.current_age_limit = 0
-        self.requires_cookies = False
-        
-        # Crear menú
-        self.create_menu()
-        
-        # Crear UI
-        self.init_ui()
-        
-        # Aplicar tema
-        self.apply_theme(self.current_theme)
-        
-    def create_menu(self):
-        menubar = self.menuBar()
-        
-        # Menú Archivo
-        file_menu = menubar.addMenu("Archivo")
-        file_menu.addAction(QAction("Configuración...", self, triggered=self.show_settings))
-        file_menu.addSeparator()
-        file_menu.addAction(QAction("Salir", self, triggered=self.close))
-        
-        # Menú Tema
-        theme_menu = menubar.addMenu("Tema")
-        theme_menu.addAction(QAction("🌞 Tema Claro", self, triggered=lambda: self.apply_theme("light")))
-        theme_menu.addAction(QAction("🌙 Tema Oscuro", self, triggered=lambda: self.apply_theme("dark")))
-        
-        # Menú Ayuda
-        help_menu = menubar.addMenu("Ayuda")
-        help_menu.addAction(QAction("Acerca de", self, triggered=self.show_about))
-        
-    def init_ui(self):
-        central_widget = QWidget()
-        self.setCentralWidget(central_widget)
-        main_layout = QVBoxLayout(central_widget)
-        main_layout.setSpacing(8)
-        main_layout.setContentsMargins(10, 10, 10, 10)
-        
-        # Sección URL - Altura fija
-        url_frame = QFrame()
-        url_frame.setFrameStyle(QFrame.Shape.StyledPanel | QFrame.Shadow.Raised)
-        url_frame.setMinimumHeight(120)
-        url_frame.setMaximumHeight(140)
-        url_layout = QVBoxLayout(url_frame)
-        url_layout.setSpacing(8)
-        
-        url_label = QLabel("URL del contenido:")
-        url_label.setContentsMargins(8, 8, 8, 8)  # Izquierda, Arriba, Derecha, Abajo
+        self.setWindowIcon(QIcon(str(ICON)) if ICON.exists() else QIcon.fromTheme("download"))
+        self.setMinimumSize(720, 400)
 
-        url_label.setFont(QFont("Arial", 10, QFont.Weight.Bold))
-        url_layout.addWidget(url_label)
-        
-        url_input_layout = QHBoxLayout()
-        self.url_input = QLineEdit()
-        self.url_input.setPlaceholderText("Pega el enlace aquí (YouTube, Twitch, Twitter/X, TikTok, Instagram, etc)...")
-        self.url_input.setMinimumHeight(40)
-        self.url_input.returnPressed.connect(self.download_direct)
-        url_input_layout.addWidget(self.url_input)
-        
-        url_buttons_layout = QHBoxLayout()
-        self.download_direct_btn = QPushButton("⬇ Descarga Directa")
-        self.download_direct_btn.setMinimumHeight(40)
-        self.download_direct_btn.setMinimumWidth(180)
-        self.download_direct_btn.setToolTip("Descarga el mejor vídeo y audio combinados")
-        
-        self.fetch_formats_btn = QPushButton("📋 Ver Formatos")
-        self.fetch_formats_btn.setMinimumHeight(40)
-        self.fetch_formats_btn.setMinimumWidth(150)
-        self.fetch_formats_btn.setToolTip("Muestra formatos disponibles para seleccionar")
-        
-        self.clear_btn = QPushButton("🗑️ Limpiar")
-        self.clear_btn.setMinimumHeight(40)
-        self.clear_btn.setMinimumWidth(120)
-        
-        url_buttons_layout.addWidget(self.download_direct_btn)
-        url_buttons_layout.addWidget(self.fetch_formats_btn)
-        url_buttons_layout.addWidget(self.clear_btn)
-        url_buttons_layout.addStretch()
-        
-        url_layout.addLayout(url_input_layout)
-        url_layout.addLayout(url_buttons_layout)
-        main_layout.addWidget(url_frame)
-        
-        # Información del contenido (inicialmente oculta) - Altura variable según contenido
-        self.content_info_frame = QFrame()
-        self.content_info_frame.setFrameStyle(QFrame.Shape.StyledPanel | QFrame.Shadow.Raised)
-        self.content_info_frame.setVisible(False)  # Oculto inicialmente
-        self.content_info_frame.setMinimumHeight(40)
-        self.content_info_frame.setMaximumHeight(80)
-        content_info_layout = QVBoxLayout(self.content_info_frame)
-        content_info_layout.setContentsMargins(12, 8, 12, 8)
-        
-        self.content_info_label = QLabel("")
-        self.content_info_label.setFont(QFont("Arial", 9))
-        self.content_info_label.setWordWrap(True)
-        content_info_layout.addWidget(self.content_info_label)
-        
-        main_layout.addWidget(self.content_info_frame)
-        
-        # Sección de formatos - Inicialmente oculta - Se expandirá
-        self.formats_frame = QFrame()
-        self.formats_frame.setFrameStyle(QFrame.Shape.StyledPanel | QFrame.Shadow.Raised)
-        self.formats_frame.setVisible(False)  # Oculto inicialmente
-        self.formats_layout = QVBoxLayout(self.formats_frame)
-        self.formats_layout.setContentsMargins(12, 12, 12, 12)
-        
-        formats_label = QLabel("Formatos Disponibles (selecciona uno de cada tipo):")
-        formats_label.setFont(QFont("Arial", 10, QFont.Weight.Bold))
-        self.formats_layout.addWidget(formats_label)
-        
-        # Contenedor principal para formatos (se llenará dinámicamente)
-        self.formats_container = QWidget()
-        self.formats_container_layout = QVBoxLayout(self.formats_container)
-        self.formats_layout.addWidget(self.formats_container, 1)  # Factor de expansión 1
-        
-        main_layout.addWidget(self.formats_frame, 1)  # Este frame se expandirá
-        
-        # Botón de descarga con selección (inicialmente oculto) - Altura fija
-        self.download_with_selection_btn = QPushButton("⬇ DESCARGAR SELECCIÓN")
-        self.download_with_selection_btn.setMinimumHeight(50)
-        self.download_with_selection_btn.setMinimumWidth(250)
-        self.download_with_selection_btn.setVisible(False)
-        main_layout.addWidget(self.download_with_selection_btn, alignment=Qt.AlignmentFlag.AlignCenter)
-        
-        # Botones de control - Altura fija
-        controls_frame = QFrame()
-        controls_frame.setFrameStyle(QFrame.Shape.StyledPanel | QFrame.Shadow.Raised)
-        controls_frame.setMinimumHeight(70)
-        controls_frame.setMaximumHeight(80)
-        controls_layout = QHBoxLayout(controls_frame)
-        controls_layout.setContentsMargins(12, 8, 12, 8)
-        
-        self.cancel_btn = QPushButton("❌ CANCELAR")
-        self.cancel_btn.setMinimumHeight(40)
-        self.cancel_btn.setMinimumWidth(150)
-        self.cancel_btn.setEnabled(False)
-        
-        controls_layout.addWidget(self.cancel_btn)
-        controls_layout.addStretch()
-        
-        self.status_label = QLabel("💤 Listo")
-        self.status_label.setFont(QFont("Arial", 9))
-        self.status_label.setContentsMargins(8, 8, 8, 8)
-        self.status_label.setMinimumWidth(200)
-        self.status_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        controls_layout.addWidget(self.status_label)
-        
-        main_layout.addWidget(controls_frame)
-        
-        # Conectar señales
-        self.download_direct_btn.clicked.connect(self.download_direct)
-        self.fetch_formats_btn.clicked.connect(self.fetch_formats)
-        self.cancel_btn.clicked.connect(self.cancel_operation)
-        self.clear_btn.clicked.connect(self.clear_all)
-        self.download_with_selection_btn.clicked.connect(self.download_with_selection)
-    
-    def apply_theme(self, theme):
-        self.current_theme = theme
-        
-        if theme == "dark":
-            dark_palette = QPalette()
-            dark_palette.setColor(QPalette.ColorRole.Window, QColor(53, 53, 53))
-            dark_palette.setColor(QPalette.ColorRole.WindowText, Qt.GlobalColor.white)
-            dark_palette.setColor(QPalette.ColorRole.Base, QColor(35, 35, 35))
-            dark_palette.setColor(QPalette.ColorRole.AlternateBase, QColor(53, 53, 53))
-            dark_palette.setColor(QPalette.ColorRole.Text, Qt.GlobalColor.white)
-            dark_palette.setColor(QPalette.ColorRole.Button, QColor(53, 53, 53))
-            dark_palette.setColor(QPalette.ColorRole.ButtonText, Qt.GlobalColor.white)
-            dark_palette.setColor(QPalette.ColorRole.Highlight, QColor(42, 130, 218))
-            
-            QApplication.instance().setPalette(dark_palette)
-            
-            style = """
-                QMainWindow { 
-                    background-color: #2b2b2b; 
-                }
-                QFrame { 
-                    background-color: #353535; 
-                    border-radius: 8px; 
-                    border: 1px solid #444444;
-                }
-                QLabel { 
-                    color: #ffffff; 
-                }
-                QLineEdit { 
-                    background-color: #454545; 
-                    color: white; 
-                    border: 2px solid #555555; 
-                    border-radius: 6px; 
-                    padding: 8px;
-                    font-size: 14px;
-                }
-                QLineEdit:focus { 
-                    border: 2px solid #2a82da;
-                    background-color: #505050;
-                }
-                QPushButton { 
-                    background-color: #4a4a4a; 
-                    color: white; 
-                    border: none; 
-                    border-radius: 6px; 
-                    padding: 10px 16px;
-                    font-weight: bold;
-                    font-size: 13px;
-                }
-                QPushButton:hover { 
-                    background-color: #5a5a5a;
-                    border: 1px solid #666666;
-                }
-                QPushButton:pressed { 
-                    background-color: #3a3a3a;
-                }
-                QPushButton:checked { 
-                    background-color: #2a82da;
-                    color: white;
-                }
-                QPushButton:disabled { 
-                    background-color: #333333;
-                    color: #777777;
-                }
-                QScrollArea { 
-                    border: 1px solid #444444;
-                    border-radius: 6px;
-                    background: #2b2b2b;
-                }
-                QScrollBar:vertical {
-                    background: #3a3a3a;
-                    width: 14px;
-                    border-radius: 7px;
-                }
-                QScrollBar::handle:vertical {
-                    background: #5a5a5a;
-                    border-radius: 7px;
-                    min-height: 30px;
-                }
-                QScrollBar::handle:vertical:hover {
-                    background: #6a6a6a;
-                }
-                QGroupBox {
-                    font-weight: bold;
-                    border: 2px solid #444444;
-                    border-radius: 8px;
-                    margin-top: 12px;
-                    padding-top: 12px;
-                }
-                QGroupBox::title {
-                    subcontrol-origin: margin;
-                    left: 12px;
-                    padding: 0 8px 0 8px;
-                }
-            """
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+
+        self.preset = QComboBox()
+        self.preset.setToolTip("Perfil de descarga: se aplica a lo que añadas a partir de ahora")
+        for name, args in PRESETS:
+            self.preset.addItem(name, args)
+        self.preset.addItem(ALBUM_NAME, ALBUM_ARGS)
+        self.album_idx = self.preset.count() - 1
+        self.preset.setItemData(
+            self.album_idx,
+            "Lista completa del álbum (pistas de estudio) en MP3 a máxima calidad, "
+            "con carátula y metadatos, en una carpeta con el nombre del disco. "
+            "Acepta cualquier URL con list=… o el ID OLAK5uy_… suelto.",
+            Qt.ItemDataRole.ToolTipRole)
+        fmt_btn = QPushButton(QIcon.fromTheme("view-list-details"), "Formatos…")
+        fmt_btn.setToolTip("Elegir formatos concretos del primer enlace del campo")
+        fmt_btn.clicked.connect(self.pick_formats)
+
+        row = QHBoxLayout()
+        self.url = QLineEdit()
+        self.url.setPlaceholderText("Pega una o varias URLs…")
+        self.url.setClearButtonEnabled(True)
+        self.url.returnPressed.connect(self.add_urls)
+        add = QPushButton(QIcon.fromTheme("list-add"), "Añadir")
+        add.clicked.connect(self.add_urls)
+        row.addWidget(self.url, 1)
+        row.addWidget(self.preset)
+        row.addWidget(fmt_btn)
+        row.addWidget(add)
+        root.addLayout(row)
+
+        opts = QHBoxLayout()
+        self.dest_btn = QPushButton(QIcon.fromTheme("folder-download"), "")
+        self.dest_btn.clicked.connect(self.choose_dest)
+        clear_btn = QPushButton(QIcon.fromTheme("edit-clear-history"), "Limpiar terminadas")
+        clear_btn.clicked.connect(self.clear_finished)
+        cfg_btn = QPushButton(QIcon.fromTheme("configure"), "")
+        cfg_btn.setToolTip("Configuración")
+        cfg_btn.clicked.connect(self.show_settings)
+        for w, stretch in ((self.dest_btn, 1), (clear_btn, 0), (cfg_btn, 0)):
+            opts.addWidget(w, stretch)
+        root.addLayout(opts)
+
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["Título", "Perfil", "Estado", "Progreso", "Velocidad", "ETA", ""])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setUniformRowHeights(True)
+        header = self.tree.header()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for col, width in ((1, 150), (2, 150), (3, 150), (4, 90), (5, 60), (6, 125)):
+            header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+            self.tree.setColumnWidth(col, width)
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self.show_menu)
+        self.tree.itemDoubleClicked.connect(lambda it, _c: self.open_folder(it.data(0, ROLE)))
+        root.addWidget(self.tree, 1)
+
+        bottom = QHBoxLayout()
+        dl_all = QPushButton(QIcon.fromTheme("download"), "Descargar todo")
+        dl_all.setToolTip("Descarga los pendientes y reanuda los pausados")
+        dl_all.clicked.connect(self.start_all)
+        pause_all = QPushButton(QIcon.fromTheme("media-playback-pause"), "Pausar todo")
+        pause_all.clicked.connect(self.pause_all)
+        bottom.addWidget(dl_all)
+        bottom.addWidget(pause_all)
+        bottom.addStretch()
+        root.addLayout(bottom)
+
+        self.refresh_dest()
+        geometry = self.cfg.s.value("geometry")
+        if geometry:
+            self.restoreGeometry(geometry)
+
+        clip = QApplication.clipboard().text().strip()
+        if clip.startswith(("http://", "https://")) and "\n" not in clip:
+            self.url.setText(clip)
+
+        missing = [b for b in ("yt-dlp", "ffmpeg") if not shutil.which(b)]
+        if missing:
+            QTimer.singleShot(0, lambda: QMessageBox.warning(
+                self, "Faltan dependencias",
+                "No encuentro en el PATH: " + ", ".join(missing)
+                + "\n\nInstálalas con: sudo pacman -S yt-dlp ffmpeg"))
+        self.update_status()
+
+    # ---------- cola ----------
+    def add_urls(self):
+        album_mode = self.preset.currentIndex() == self.album_idx
+        urls = [u for u in self.url.text().split()
+                if u.startswith(("http://", "https://"))
+                or (album_mode and ALBUM_ID.fullmatch(u))]
+        if not urls:
+            self.statusBar().showMessage("No hay ninguna URL válida", 4000)
+            return
+        args = self.preset.currentData()
+        profile = self.preset.currentText()
+        dest = self.cfg.get("dest")
+        if self.cfg.get("ask_dest"):
+            dest = QFileDialog.getExistingDirectory(self, "¿Dónde guardar?", dest)
+            if not dest:
+                return
+        for url in urls:
+            album = False
+            if album_mode and (canonical := album_url(url)):
+                url, album = canonical, True
+            job = Job(url, args, dest, self.cfg, album, profile)
+            job.changed.connect(self.refresh)
+            job.done.connect(self.on_done)
+            item = QTreeWidgetItem([url, profile, "", "", "", "", ""])
+            item.setData(0, ROLE, job)
+            item.setToolTip(1, "yt-dlp " + " ".join(args))
+            self.tree.addTopLevelItem(item)
+            bar = QProgressBar()
+            bar.setRange(0, 100)
+            self.tree.setItemWidget(item, 3, bar)
+            actions = RowActions(self, job)
+            self.tree.setItemWidget(item, 6, actions)
+            self.jobs.append(job)
+            self.items[job] = (item, bar, actions)
+            self.refresh(job)
+        self.url.clear()
+        self.update_status()
+
+    def pump(self):
+        if self.closing:
+            return
+        active = sum(j.running() for j in self.jobs)
+        for job in self.jobs:
+            if active >= self.cfg.get("max_parallel"):
+                break
+            if job.state == "En cola":
+                job.start()
+                active += 1
+
+    def refresh(self, job):
+        if job not in self.items:
+            return
+        item, bar, actions = self.items[job]
+        actions.sync(job)
+        item.setText(0, job.title)
+        item.setText(2, job.state)
+        item.setText(4, job.speed)
+        item.setText(5, job.eta)
+        item.setToolTip(2, job.errors[-1] if job.failed and job.errors else job.state)
+        bar.setValue(int(job.percent))
+        self.update_status()
+
+    def on_done(self, job):
+        if job.state == "Completado":
+            body = f"{job.item_total} pistas · {job.title}" if job.item_total else job.title
+            self.notify("Descarga completada", body)
+        elif job.failed:
+            head = ("Descarga terminada con errores" if job.state.startswith("Terminada")
+                    else "Error en la descarga")
+            detail = job.errors[-1][:150] if job.errors else job.title
+            self.notify(head, f"{job.title}\n{detail}")
+        self.pump()
+
+    def notify(self, title, body):
+        if shutil.which("notify-send"):
+            QProcess.startDetached("notify-send", ["-a", "qt-dlp", "-i", "download", title, body])
+
+    def update_status(self):
+        active = sum(j.running() for j in self.jobs)
+        queued = sum(j.state == "En cola" for j in self.jobs)
+        pending = sum(j.state == "Pendiente" for j in self.jobs)
+        paused = sum(j.state == "Pausado" for j in self.jobs)
+        self.statusBar().showMessage(
+            f"{active} activas · {queued} en cola · {paused} pausadas · {pending} pendientes")
+
+    def start_jobs(self, jobs):
+        for job in jobs:
+            if job.running() or job.state == "En cola":
+                continue
+            if job.state == "Pausado":
+                job.resume()
+                continue
+            job.reset()
+            job.state = "En cola"
+            self.refresh(job)
+        self.pump()
+
+    def start_all(self):
+        """Pendientes y pausadas (las reanuda), más canceladas o con error."""
+        self.start_jobs([j for j in self.jobs
+                         if j.state in ("Pendiente", "Pausado", "Cancelado")
+                         or j.failed])
+
+    def toggle_pause(self, job):
+        if job.state == "Pausado":
+            self.resume_jobs([job])
         else:
-            QApplication.instance().setPalette(QApplication.instance().style().standardPalette())
-            
-            style = """
-                QMainWindow { 
-                    background-color: #f5f5f5; 
-                }
-                QFrame { 
-                    background-color: white; 
-                    border-radius: 8px; 
-                    border: 1px solid #dddddd;
-                }
-                QLabel { 
-                    color: #333333; 
-                }
-                QLineEdit { 
-                    background-color: white; 
-                    color: black; 
-                    border: 2px solid #cccccc; 
-                    border-radius: 6px; 
-                    padding: 8px;
-                    font-size: 14px;
-                }
-                QLineEdit:focus { 
-                    border: 2px solid #2a82da;
-                    background-color: #f9f9f9;
-                }
-                QPushButton { 
-                    background-color: #f0f0f0; 
-                    color: #333333; 
-                    border: 1px solid #cccccc; 
-                    border-radius: 6px; 
-                    padding: 10px 16px;
-                    font-weight: bold;
-                    font-size: 13px;
-                }
-                QPushButton:hover { 
-                    background-color: #e0e0e0;
-                    border: 1px solid #bbbbbb;
-                }
-                QPushButton:pressed { 
-                    background-color: #d0d0d0;
-                }
-                QPushButton:checked { 
-                    background-color: #2a82da;
-                    color: white;
-                    border: 1px solid #1a72ca;
-                }
-                QPushButton:disabled { 
-                    background-color: #f9f9f9;
-                    color: #aaaaaa;
-                }
-                QScrollArea { 
-                    border: 1px solid #dddddd;
-                    border-radius: 6px;
-                    background: white;
-                }
-                QScrollBar:vertical {
-                    background: #f0f0f0;
-                    width: 14px;
-                    border-radius: 7px;
-                }
-                QScrollBar::handle:vertical {
-                    background: #c0c0c0;
-                    border-radius: 7px;
-                    min-height: 30px;
-                }
-                QScrollBar::handle:vertical:hover {
-                    background: #a0a0a0;
-                }
-                QGroupBox {
-                    font-weight: bold;
-                    border: 2px solid #dddddd;
-                    border-radius: 8px;
-                    margin-top: 12px;
-                    padding-top: 12px;
-                }
-                QGroupBox::title {
-                    subcontrol-origin: margin;
-                    left: 12px;
-                    padding: 0 8px 0 8px;
-                }
-            """
-        
-        QApplication.instance().setStyleSheet(style)
-    
+            job.pause()
+
+    def remove(self, job):
+        job.cancel()
+        item = self.items.pop(job)[0]
+        self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(item))
+        self.jobs.remove(job)
+        self.update_status()
+
+    def clear_finished(self):
+        for job in list(self.jobs):
+            if job.state in ("Completado", "Cancelado") or job.failed:
+                self.remove(job)
+
+    def open_folder(self, job):
+        found = Path(job.filepath) if job.filepath else None
+        folder = found.parent if found and found.exists() else Path(job.dest)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def show_menu(self, pos):
+        item = self.tree.itemAt(pos)
+        if not item:
+            return
+        job = item.data(0, ROLE)
+        menu = QMenu(self)
+        menu.addAction(QIcon.fromTheme("folder-open"), "Abrir carpeta",
+                       lambda: self.open_folder(job))
+        menu.addAction(QIcon.fromTheme("edit-copy"), "Copiar URL",
+                       lambda: QApplication.clipboard().setText(job.url))
+        menu.addAction(QIcon.fromTheme("view-list-text"), "Ver registro",
+                       lambda: LogDialog(job, self).exec())
+        menu.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def pause_all(self):
+        for job in self.jobs:
+            job.pause()
+
+    def resume_jobs(self, jobs):
+        for job in jobs:
+            job.resume()
+        self.pump()
+
+    # ---------- opciones ----------
+    def refresh_dest(self):
+        path = self.cfg.get("dest")
+        self.dest_btn.setText(Path(path).name or path)
+        self.dest_btn.setToolTip("Carpeta de descarga: " + path)
+
+    def choose_dest(self):
+        path = QFileDialog.getExistingDirectory(self, "Carpeta de descarga", self.cfg.get("dest"))
+        if path:
+            self.cfg.set("dest", path)
+            self.refresh_dest()
+
+    def pick_formats(self):
+        urls = self.url.text().split()
+        dialog = FormatsDialog(urls[0] if urls else "", self.cfg, self)
+        if not (dialog.exec() and dialog.format_spec):
+            return
+        label, args = f"Personalizado ({dialog.format_spec})", ["-f", dialog.format_spec]
+        if self.custom_idx is None:
+            self.preset.addItem(label, args)
+            self.custom_idx = self.preset.count() - 1
+        else:
+            self.preset.setItemText(self.custom_idx, label)
+            self.preset.setItemData(self.custom_idx, args)
+        self.preset.setCurrentIndex(self.custom_idx)
+
     def show_settings(self):
-        dialog = SettingsDialog(self.config, self)
-        if dialog.exec():
-            QMessageBox.information(self, "Configuración", "Los cambios se aplicarán en la próxima operación.")
-    
-    def create_format_button(self, fmt):
-        btn = QPushButton(fmt["desc"])
-        btn.setCheckable(True)
-        btn.format_id = fmt["id"]
-        btn.format_type = fmt["type"]
-        btn.setMinimumHeight(60)
-        btn.setMaximumWidth(350)
-        
-        # Estilo para botones tipo radio (solo uno seleccionado)
-        btn.setStyleSheet("""
-            QPushButton {
-                text-align: left;
-                padding: 8px;
-                border: 2px solid #555555;
-            }
-            QPushButton:checked {
-                background-color: #2a82da;
-                color: white;
-                border: 2px solid #1a72ca;
-            }
-            QPushButton:hover:!checked {
-                background-color: #5a5a5a;
-                border: 2px solid #666666;
-            }
-        """)
-        
-        btn.clicked.connect(lambda checked, b=btn: self.on_format_button_clicked(b, checked))
-        return btn
-    
-    def on_format_button_clicked(self, clicked_button, checked):
-        """Maneja clics en botones de formato (comportamiento tipo radio)"""
-        if not checked:
-            # Si se hace clic en un botón ya seleccionado, mantenerlo seleccionado
-            clicked_button.setChecked(True)
-            return
-            
-        # Deseleccionar otros botones del mismo tipo
-        if clicked_button.format_type == "video":
-            for btn in self.video_buttons:
-                if btn != clicked_button:
-                    btn.setChecked(False)
-        else:
-            for btn in self.audio_buttons:
-                if btn != clicked_button:
-                    btn.setChecked(False)
-        
-        self.update_download_selection_btn()
-    
-    def update_download_selection_btn(self):
-        has_video = any(btn.isChecked() for btn in self.video_buttons)
-        has_audio = any(btn.isChecked() for btn in self.audio_buttons)
-        
-        if has_video or has_audio:
-            self.download_with_selection_btn.setEnabled(True)
-        else:
-            self.download_with_selection_btn.setEnabled(False)
-    
-    def clear_formats_container(self):
-        """Limpia el contenedor de formatos"""
-        # Limpiar listas de botones
-        self.video_buttons.clear()
-        self.audio_buttons.clear()
-        
-        # Limpiar layout del contenedor
-        while self.formats_container_layout.count():
-            item = self.formats_container_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-            elif item.layout():
-                # Limpiar sub-layouts
-                sublayout = item.layout()
-                while sublayout.count():
-                    subitem = sublayout.takeAt(0)
-                    if subitem.widget():
-                        subitem.widget().deleteLater()
-    
-    def clear_formats(self):
-        self.clear_formats_container()
-        self.hide_content_info()
-        self.hide_formats_section()
-        self.download_with_selection_btn.setVisible(False)
-        self.formats_loaded = False
-        self.current_age_limit = 0
-        self.requires_cookies = False
-        
-        # Ajustar tamaño de ventana
-        self.resize(800, 400)
-    
-    def show_content_info(self, title, age_limit, requires_cookies):
-        """Muestra la información del contenido"""
-        age_info = ""
-        if age_limit > 0:
-            age_info = f" 🔞 +{age_limit}"
-            if requires_cookies:
-                age_info += " (requiere cookies)"
-        
-        self.content_info_label.setText(f"📺 {title}{age_info}")
-        self.content_info_frame.setVisible(True)
-        
-    def hide_content_info(self):
-        """Oculta la información del contenido"""
-        self.content_info_frame.setVisible(False)
-        self.content_info_label.setText("")
-    
-    def show_formats_section(self):
-        """Muestra la sección de formatos"""
-        self.formats_frame.setVisible(True)
-        
-    def hide_formats_section(self):
-        """Oculta la sección de formatos"""
-        self.formats_frame.setVisible(False)
-    
-    def download_direct(self):
-        url = self.url_input.text().strip()
-        if not url:
-            QMessageBox.warning(self, "Advertencia", "Por favor, introduce una URL")
-            return
-        
-        # Obtener información básica del contenido para mostrar nombre
-        try:
-            # Comando rápido para obtener solo el título
-            cmd = ["yt-dlp", "--get-title", url]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-            if result.returncode == 0:
-                title = result.stdout.strip()
-                self.show_content_info(title, 0, False)
-        except:
-            # Si falla, no mostramos info
-            pass
-        
-        # Ocultar secciones de formatos si estaban visibles
-        self.hide_formats_section()
-        self.download_with_selection_btn.setVisible(False)
-        
-        self.start_download(url, None)
-    
-    def fetch_formats(self):
-        url = self.url_input.text().strip()
-        if not url:
-            QMessageBox.warning(self, "Advertencia", "Por favor, introduce una URL")
-            return
-        
-        self.clear_formats()
-        self.status_label.setText("⏳ Obteniendo formatos...")
-        self.download_direct_btn.setEnabled(False)
-        self.fetch_formats_btn.setEnabled(False)
-        self.url_input.setEnabled(False)
-        self.cancel_btn.setEnabled(True)
-        
-        # Para obtener formatos, NO usar cookies inicialmente
-        # Las cookies solo se usarán si detectamos restricción de edad
-        self.formats_thread = FormatsThread(
-            url, 
-            use_cookies=False,  # Siempre intentar primero sin cookies
-            browser=self.config.get_preferred_browser()
-        )
-        self.formats_thread.formats_ready.connect(self.display_formats)
-        self.formats_thread.error.connect(self.show_error)
-        self.formats_thread.start()
-    
-    def display_formats(self, formats):
-        self.download_direct_btn.setEnabled(True)
-        self.fetch_formats_btn.setEnabled(True)
-        self.url_input.setEnabled(True)
-        self.cancel_btn.setEnabled(False)
-        
-        title = formats.get("title", "Contenido sin título")
-        self.current_age_limit = formats.get("age_limit", 0)
-        self.requires_cookies = formats.get("requires_cookies", False)
-        
-        # Mostrar información del contenido
-        self.show_content_info(title, self.current_age_limit, self.requires_cookies)
-        
-        if not any([formats["video"], formats["audio"]]):
-            self.status_label.setText("❌ No se encontraron formatos separados")
-            return
-        
-        # Obtener el diseño seleccionado
-        layout_type = self.config.get_formats_layout()
-        
-        if layout_type == "two_columns":
-            self.display_formats_two_columns(formats)
-        else:
-            self.display_formats_single_column(formats)
-        
-        # Mostrar sección de formatos y botón de descarga
-        self.show_formats_section()
-        self.download_with_selection_btn.setVisible(True)
-        self.update_download_selection_btn()
-        
-        video_count = len(formats['video'])
-        audio_count = len(formats['audio'])
-        
-        if self.requires_cookies:
-            self.status_label.setText(f"✅ {video_count} vídeos, {audio_count} audios (requiere cookies)")
-        else:
-            self.status_label.setText(f"✅ {video_count} vídeos, {audio_count} audios")
-        
-        self.formats_loaded = True
-        # Ajustar tamaño de ventana para mostrar contenido
-        self.resize(1000, 760)
-    
-    def display_formats_two_columns(self, formats):
-        """Muestra formatos en dos columnas (video izquierda, audio derecha)"""
-        # Crear un layout horizontal principal
-        main_horizontal = QHBoxLayout()
-        main_horizontal.setSpacing(20)
-        
-        # Columna de video
-        if formats["video"]:
-            video_frame = QFrame()
-            video_frame.setFrameStyle(QFrame.Shape.StyledPanel | QFrame.Shadow.Raised)
-            video_layout = QVBoxLayout(video_frame)
-            
-            video_label = QLabel("🎥 Formatos de Video (selecciona uno):")
-            video_label.setFont(QFont("Arial", 11, QFont.Weight.Bold))
-            video_layout.addWidget(video_label)
-            
-            video_scroll = QScrollArea()
-            video_scroll.setWidgetResizable(True)
-            video_scroll_content = QWidget()
-            video_buttons_layout = QVBoxLayout(video_scroll_content)
-            video_buttons_layout.setSpacing(5)
-            
-            for fmt in formats["video"]:
-                btn = self.create_format_button(fmt)
-                self.video_buttons.append(btn)
-                video_buttons_layout.addWidget(btn)
-            
-            video_scroll.setWidget(video_scroll_content)
-            video_layout.addWidget(video_scroll)
-            main_horizontal.addWidget(video_frame, 1)  # Factor de estiramiento 1
-        
-        # Columna de audio
-        if formats["audio"]:
-            audio_frame = QFrame()
-            audio_frame.setFrameStyle(QFrame.Shape.StyledPanel | QFrame.Shadow.Raised)
-            audio_layout = QVBoxLayout(audio_frame)
-            
-            audio_label = QLabel("🔊 Formatos de Audio (selecciona uno):")
-            audio_label.setFont(QFont("Arial", 11, QFont.Weight.Bold))
-            audio_layout.addWidget(audio_label)
-            
-            audio_scroll = QScrollArea()
-            audio_scroll.setWidgetResizable(True)
-            audio_scroll_content = QWidget()
-            audio_buttons_layout = QVBoxLayout(audio_scroll_content)
-            audio_buttons_layout.setSpacing(5)
-            
-            for fmt in formats["audio"]:
-                btn = self.create_format_button(fmt)
-                self.audio_buttons.append(btn)
-                audio_buttons_layout.addWidget(btn)
-            
-            audio_scroll.setWidget(audio_scroll_content)
-            audio_layout.addWidget(audio_scroll)
-            main_horizontal.addWidget(audio_frame, 1)  # Factor de estiramiento 1
-        
-        # Añadir el layout horizontal al contenedor
-        self.formats_container_layout.addLayout(main_horizontal)
-    
-    def display_formats_single_column(self, formats):
-        """Muestra formatos en una sola columna"""
-        # Frame para todos los formatos
-        all_formats_frame = QFrame()
-        all_formats_layout = QVBoxLayout(all_formats_frame)
-        all_formats_layout.setSpacing(10)
-        
-        # Sección de video
-        if formats["video"]:
-            video_label = QLabel("🎥 Formatos de Video:")
-            video_label.setFont(QFont("Arial", 11, QFont.Weight.Bold))
-            all_formats_layout.addWidget(video_label)
-            
-            video_container = QWidget()
-            video_layout = QVBoxLayout(video_container)
-            video_layout.setSpacing(5)
-            
-            for fmt in formats["video"]:
-                btn = self.create_format_button(fmt)
-                self.video_buttons.append(btn)
-                video_layout.addWidget(btn)
-            
-            all_formats_layout.addWidget(video_container)
-            all_formats_layout.addSpacing(15)
-        
-        # Sección de audio
-        if formats["audio"]:
-            audio_label = QLabel("🔊 Formatos de Audio:")
-            audio_label.setFont(QFont("Arial", 11, QFont.Weight.Bold))
-            all_formats_layout.addWidget(audio_label)
-            
-            audio_container = QWidget()
-            audio_layout = QVBoxLayout(audio_container)
-            audio_layout.setSpacing(5)
-            
-            for fmt in formats["audio"]:
-                btn = self.create_format_button(fmt)
-                self.audio_buttons.append(btn)
-                audio_layout.addWidget(btn)
-            
-            all_formats_layout.addWidget(audio_container)
-        
-        # Scroll area para la columna única
-        scroll_area = QScrollArea()
-        scroll_area.setWidgetResizable(True)
-        scroll_area.setWidget(all_formats_frame)
-        
-        self.formats_container_layout.addWidget(scroll_area)
-    
-    def download_with_selection(self):
-        url = self.url_input.text().strip()
-        if not url:
-            QMessageBox.warning(self, "Advertencia", "Por favor, introduce una URL")
-            return
-        
-        selected_video = None
-        selected_audio = None
-        
-        for btn in self.video_buttons:
-            if btn.isChecked():
-                selected_video = btn.format_id
-                break
-        
-        for btn in self.audio_buttons:
-            if btn.isChecked():
-                selected_audio = btn.format_id
-                break
-        
-        format_spec = ""
-        if selected_video and selected_audio:
-            format_spec = f"{selected_video}+{selected_audio}"
-        elif selected_video:
-            format_spec = selected_video
-        elif selected_audio:
-            format_spec = selected_audio
-        else:
-            QMessageBox.warning(self, "Advertencia", "Por favor, selecciona al menos un formato")
-            return
-        
-        self.start_download(url, format_spec)
-    
-    def start_download(self, url, format_spec):
-        self.current_download_url = url
-        self.current_format_spec = format_spec
-        
-        # Comenzar siempre sin cookies
-        self.status_label.setText("⏬ Iniciando descarga (sin cookies)...")
-        self.download_direct_btn.setEnabled(False)
-        self.fetch_formats_btn.setEnabled(False)
-        self.download_with_selection_btn.setEnabled(False)
-        self.url_input.setEnabled(False)
-        self.cancel_btn.setEnabled(True)
-        
-        self.download_thread = DownloadThread(
-            url=url,
-            format_spec=format_spec,
-            use_cookies=False,
-            browser=self.config.get_preferred_browser()
-        )
-        
-        self.download_thread.progress.connect(self.update_status)
-        self.download_thread.finished.connect(self.download_finished)
-        self.download_thread.error.connect(self.download_error)
-        self.download_thread.retry_with_cookies.connect(self.retry_download_with_cookies)
-        
-        self.download_thread.start()
-    
-    def retry_download_with_cookies(self):
-        """Reintenta la descarga con cookies (para contenido con restricción de edad)"""
-        self.status_label.setText("⚠️ Reintentando con cookies (contenido restringido)...")
-        
-        self.download_thread = DownloadThread(
-            url=self.current_download_url,
-            format_spec=self.current_format_spec,
-            use_cookies=True,
-            browser=self.config.get_preferred_browser()
-        )
-        
-        self.download_thread.progress.connect(self.update_status)
-        self.download_thread.finished.connect(self.download_finished)
-        self.download_thread.error.connect(self.download_error)
-        
-        self.download_thread.start()
-    
-    def update_status(self, message):
-        if any(keyword in message.lower() for keyword in ["download", "eta", "merged", "100%", "already", "of", "at", "in"]):
-            # Mostrar mensajes de progreso más cortos
-            short_msg = message[:70] + "..." if len(message) > 70 else message
-            self.status_label.setText(f"⏬ {short_msg}")
-    
-    def download_finished(self):
-        self.status_label.setText("✅ ¡Descarga completada!")
-        self.reset_ui_after_download()
-        
-        reply = QMessageBox.question(
-            self, "Descarga completada",
-            "¡Descarga completada con éxito!\n\n¿Deseas descargar otro contenido?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
-        
-        if reply == QMessageBox.StandardButton.Yes:
-            self.clear_all()
-    
-    def download_error(self, message):
-        error_lower = message.lower()
-        
-        # Verificar si es un error de cookies
-        cookie_error_indicators = [
-            "cookies are missing",
-            "cookies invalid", 
-            "failed to import cookies",
-            "no cookies found",
-            "cookies from browser",
-            "cannot extract cookie",
-            "cookie error",
-            "extract cookie"
-        ]
-        
-        is_cookie_error = any(indicator in error_lower for indicator in cookie_error_indicators)
-        
-        # Si es un error de cookies
-        if is_cookie_error:
-            QMessageBox.warning(
-                self, "Error con cookies",
-                "Las cookies no funcionaron correctamente.\n\n"
-                "Posibles causas:\n"
-                "1. El navegador no está instalado\n"
-                "2. No has iniciado sesión en el navegador seleccionado\n"
-                "3. Las cookies están bloqueadas\n"
-                "4. El navegador está cerrado o en modo privado\n\n"
-                "Solución: Selecciona 'none' en Configuración para no usar cookies,\n"
-                "o asegúrate de haber iniciado sesión en YouTube con el navegador seleccionado."
-            )
-        else:
-            # Error genérico
-            QMessageBox.critical(self, "Error de descarga", message[:500])
-        
-        self.reset_ui_after_download()
-    
-    def show_error(self, message):
-        QMessageBox.critical(self, "Error", message)
-        
-        self.status_label.setText("❌ Error en la operación")
-        self.reset_ui_after_download()
-    
-    def reset_ui_after_download(self):
-        self.download_direct_btn.setEnabled(True)
-        self.fetch_formats_btn.setEnabled(True)
-        self.url_input.setEnabled(True)
-        self.cancel_btn.setEnabled(False)
-        
-        if self.formats_loaded:
-            self.download_with_selection_btn.setEnabled(True)
-    
-    def cancel_operation(self):
-        if self.download_thread and self.download_thread.isRunning():
-            self.download_thread.cancel()
-            self.download_thread.wait(1000)
-        if self.formats_thread and self.formats_thread.isRunning():
-            self.formats_thread.terminate()
-            self.formats_thread.wait(1000)
-        
-        self.status_label.setText("⏹️ Operación cancelada")
-        self.reset_ui_after_download()
-    
-    def clear_all(self):
-        self.url_input.clear()
-        self.status_label.setText("💤 Listo")
-        self.clear_formats()
-        self.cancel_operation()
-    
-    def show_about(self):
-        QMessageBox.information(
-            self, "Acerca de qt-dlp",
-            "qt-dlp - Interfaz gráfica para yt-dlp\n\n"
-            "Versión 2.4\n\n"
-            "Características:\n"
-            "• Dos diseños de interfaz (columna única/dos columnas)\n"
-            "• Detección automática de contenido restringido\n"
-            "• Temas claro/oscuro\n\n"
-            "Funcionamiento:\n"
-            "1. Primero intenta sin cookies (más rápido y privado)\n"
-            "2. Si falla por restricción de edad, usa cookies automáticamente\n"
-            "3. Selecciona el navegador en Configuración → Navegador para cookies\n\n"
-            "¡Disfruta descargando!"
-        )
+        SettingsDialog(self.cfg, self).exec()
+        self.pump()
+
+    def closeEvent(self, event):
+        self.closing = True
+        self.cfg.s.setValue("geometry", self.saveGeometry())
+        for job in self.jobs:
+            job.cancelled = True
+            if job.running():
+                job.proc.kill()
+                job.proc.waitForFinished(500)
+        super().closeEvent(event)
+
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
-    app.setFont(QFont("Segoe UI", 10))
-    
-    window = QtDLP()
+    app.setApplicationName("qt-dlp")
+    window = MainWindow()
     window.show()
     sys.exit(app.exec())
