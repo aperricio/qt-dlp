@@ -1,8 +1,8 @@
-<p align="center">
-  <img src="img/qt-dlp.png" alt="qt-dlp" width="160">
-</p>
-
 <h1 align="center">qt-dlp</h1>
+
+<p align="center">
+  <img src="img/qt-dlp.png" alt="qt-dlp" width="500">
+</p>
 
 <p align="center">
   Una interfaz gráfica sencilla y potente para <a href="https://github.com/yt-dlp/yt-dlp">yt-dlp</a>, escrita en Qt 6.
