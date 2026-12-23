@@ -42,11 +42,15 @@ ALBUM_NAME = "Álbum MP3 (YouTube Music)"
 ALBUM_ARGS = ["-x", "--audio-format", "mp3", "--audio-quality", "0",
               "--embed-thumbnail", "--embed-metadata"]
 ALBUM_TEMPLATE = "%(playlist_title)s/%(playlist_index)02d - %(title)s.%(ext)s"
+# Recorte central a cuadrado: 1280x720 -> 720x720 (una imagen ya cuadrada no cambia)
+SQUARE_PPA = 'ThumbnailsConvertor+FFmpeg_o:-c:v mjpeg -vf crop="\'min(iw,ih)\':\'min(iw,ih)\'"'
 ALBUM_ID = re.compile(r"OLAK5uy_[\w-]+")
 CHECKS = [
     ("ask_dest", "Preguntar la carpeta en cada descarga"),
     ("embed_metadata", "Incrustar metadatos"),
     ("embed_thumbnail", "Incrustar miniatura"),
+    ("square_thumb", "Recortar la miniatura a cuadrada en audio (recorte central)"),
+    ("album_cover", "Guardar la carátula como cover.jpg en los álbumes de YouTube Music"),
     ("embed_subs", "Incrustar subtítulos (es, en)"),
     ("sponsorblock", "Quitar patrocinios (SponsorBlock)"),
     ("playlists", "Descargar listas de reproducción completas"),
@@ -90,7 +94,7 @@ class Config:
             QStandardPaths.StandardLocation.DownloadLocation)
         self.defaults = {
             "preferred_browser": "firefox", "max_parallel": 2, "ask_dest": False,
-            "embed_metadata": True, "embed_thumbnail": False,
+            "embed_metadata": True, "embed_thumbnail": False, "square_thumb": True, "album_cover": False,
             "embed_subs": False, "sponsorblock": False, "playlists": False,
             "template": "%(title)s [%(id)s].%(ext)s", "extra": "",
             "dest": desktop, "temp": downloads,
@@ -152,6 +156,9 @@ class Job(QObject):
             a += ["--sponsorblock-remove", "sponsor"]
         if self.use_cookies:
             a += ["--cookies-from-browser", c.get("preferred_browser")]
+        embeds = c.get("embed_thumbnail") or "--embed-thumbnail" in self.fmt_args
+        if embeds and "-x" in self.fmt_args and c.get("square_thumb"):
+            a += ["--convert-thumbnails", "jpg", "--ppa", SQUARE_PPA]
         a += shlex.split(c.get("extra"))
         return a + [self.url]
 
@@ -211,6 +218,9 @@ class Job(QObject):
         elif line.startswith("[Merger]") and '"' in line:
             self.filepath = line.split('"')[1]
             self.state = "Procesando"
+        elif line.startswith("[ExtractAudio] Destination:"):
+            self.filepath = line.split(":", 1)[1].strip()
+            self.state = "Procesando"
         elif line.startswith("[MoveFiles]"):
             moved = re.search(r'Moving file "(.*)" to "(.*)"', line)
             if moved:
@@ -246,8 +256,33 @@ class Job(QObject):
             else:
                 msg = (self.errors or self.last_lines or [f"código {code}"])[-1]
                 self.state = "Error: " + msg[:120]
+        if (self.album and self.cfg.get("album_cover")
+                and (self.state == "Completado" or self.state.startswith("Terminada"))):
+            self.save_cover()
         self.changed.emit(self)
         self.done.emit(self)
+
+    def save_cover(self):
+        """Extrae la carátula incrustada de una pista y la guarda como cover.jpg."""
+        folder = Path(self.filepath).parent if self.filepath else None
+        tracks = sorted(folder.glob("*.mp3")) if folder and folder.is_dir() else []
+        if not tracks:
+            self.log.append("[qt-dlp] No encuentro pistas MP3 de donde sacar la carátula")
+            return
+        out = folder / "cover.jpg"
+        proc = QProcess(self)
+        proc.finished.connect(lambda code, _s: self._cover_done(code, out, proc))
+        self.log.append(f"[qt-dlp] Guardando la carátula en {out}")
+        proc.start("ffmpeg", ["-y", "-loglevel", "error", "-i", str(tracks[0]),
+                              "-map", "0:v:0", "-frames:v", "1", "-q:v", "1", str(out)])
+
+    def _cover_done(self, code, out, proc):
+        if code == 0 and out.exists():
+            self.log.append("[qt-dlp] cover.jpg guardada")
+        else:
+            err = bytes(proc.readAllStandardError()).decode("utf-8", "replace").strip()
+            self.log.append("[qt-dlp] No se pudo guardar cover.jpg: " + err[:200])
+        proc.deleteLater()
 
     def cancel(self):
         self.cancelled = True
@@ -548,12 +583,15 @@ class MainWindow(QMainWindow):
         cfg_btn = QPushButton(QIcon.fromTheme("configure"), "")
         cfg_btn.setToolTip("Configuración")
         cfg_btn.clicked.connect(self.show_settings)
-        for w, stretch in ((self.dest_btn, 1), (clear_btn, 0), (cfg_btn, 0)):
-            opts.addWidget(w, stretch)
+        self.dest_btn.setFixedWidth(200)
+        opts.addStretch()
+        opts.addWidget(self.dest_btn)
+        opts.addWidget(clear_btn)
+        opts.addWidget(cfg_btn)
         root.addLayout(opts)
 
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["Título", "Perfil", "Estado", "Progreso", "Velocidad", "ETA", ""])
+        self.tree.setHeaderLabels(["Título", "Perfil", "Estado", "Progreso", "Velocidad", "ETA", "Acciones"])
         self.tree.setRootIsDecorated(False)
         self.tree.setUniformRowHeights(True)
         header = self.tree.header()
@@ -572,6 +610,7 @@ class MainWindow(QMainWindow):
         dl_all.clicked.connect(self.start_all)
         pause_all = QPushButton(QIcon.fromTheme("media-playback-pause"), "Pausar todo")
         pause_all.clicked.connect(self.pause_all)
+        bottom.addStretch()
         bottom.addWidget(dl_all)
         bottom.addWidget(pause_all)
         bottom.addStretch()
@@ -746,7 +785,9 @@ class MainWindow(QMainWindow):
     # ---------- opciones ----------
     def refresh_dest(self):
         path = self.cfg.get("dest")
-        self.dest_btn.setText(Path(path).name or path)
+        text = self.dest_btn.fontMetrics().elidedText(
+            Path(path).name or path, Qt.TextElideMode.ElideMiddle, 150)
+        self.dest_btn.setText(text)
         self.dest_btn.setToolTip("Carpeta de descarga: " + path)
 
     def choose_dest(self):
