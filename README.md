@@ -17,8 +17,10 @@
 - **Pausa y reanudar**, global o por descarga. Al pausar se detiene yt-dlp conservando los archivos parciales; al reanudar continúa por donde iba.
 - **Cola con límite** de descargas simultáneas, con barra de progreso, velocidad y tiempo restante por descarga.
 - **Modo álbum de YouTube Music:** descarga el disco completo con las pistas de estudio, en MP3 a máxima calidad, con carátula y metadatos.
+- **Carátula del disco como `cover.jpg`** (opcional): en el modo álbum puede guardar la carátula junto a las pistas, en la misma carpeta.
 - **Miniaturas cuadradas en audio:** al incrustar la carátula en un MP3, Opus o M4A, se recorta al cuadrado central (una imagen de 1280×720 pasa a 720×720), como esperan los reproductores de música. No afecta a los vídeos.
 - **Carpeta temporal:** los archivos parciales y el procesado ocurren en una carpeta temporal y, al terminar, el archivo final se mueve al destino.
+- **Búsqueda integrada:** si en lugar de una URL escribes texto, busca en YouTube y muestra los resultados con vista previa; desde ahí puedes reproducirlos con tu reproductor o añadirlos a la lista de descargas.
 - **Formatos a la carta:** una tabla con todos los formatos disponibles (incluidos los combinados) para elegir uno, o uno de vídeo y otro de audio.
 - **Contenido con restricción de edad:** si yt-dlp lo pide, reintenta automáticamente con las cookies de tu navegador.
 - **Notificaciones** del escritorio al terminar y registro completo de yt-dlp por descarga, para diagnosticar fallos.
@@ -30,6 +32,7 @@
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp)
 - [ffmpeg](https://ffmpeg.org/) (necesario para fusionar vídeo y audio, y para convertir a MP3; para MP3 hace falta un ffmpeg con soporte de `libmp3lame`)
 - Opcional: `notify-send` (paquete `libnotify`) para los avisos del escritorio
+- Opcional: un reproductor para la función *Reproducir* de las búsquedas: `mpv` (recomendado), `haruna`, `celluloid`, `vlc` o `smplayer`
  
 ## Instalación
  
@@ -73,12 +76,23 @@ El icono se busca en `img/qt-dlp.png`, junto al script, así que puedes mover la
  
 ## Uso
  
-1. **Pega** una o varias URLs (separadas por espacios o saltos de línea) en el campo superior. Si al abrir la aplicación hay una URL en el portapapeles, la rellena por ti.
+1. **Pega** una o varias URLs (separadas por espacios o saltos de línea) en el campo superior. Si al abrir la aplicación hay una URL en el portapapeles, la rellena por ti. Si en vez de una URL escribes texto, se abre una [búsqueda](#búsqueda).
 2. **Elige el perfil** en el desplegable situado entre la URL y *Añadir*. Por defecto es *Mejor calidad*.
 3. Pulsa **Añadir** (o Intro). Las URLs aparecen en la lista como *Pendiente*, con su perfil indicado.
 4. Pulsa **Descargar todo**, o el botón de descarga de una fila concreta.
  
 El perfil y la carpeta de destino se fijan en el momento de añadir. Cambiar el desplegable después no afecta a lo que ya está en la lista.
+ 
+### Búsqueda
+ 
+Si escribes texto que no es un enlace (por ejemplo `lofi hip hop`) y pulsas Intro o *Añadir*, se abre una ventana con los 15 primeros resultados de YouTube. La búsqueda la hace el propio yt-dlp.
+ 
+- A la izquierda se ve la vista previa del resultado seleccionado, con su título, canal y duración.
+- **Añadir a la lista** (o doble clic) añade los resultados seleccionados a la lista de descargas, con el perfil que tengas elegido en ese momento. Puedes seleccionar varios con Ctrl o Mayús.
+- **Reproducir** abre el vídeo en el primer reproductor que encuentre, por este orden: mpv, haruna, celluloid, vlc y smplayer (o el que indiques en *Configuración*). mpv, haruna y celluloid reciben la URL directamente; con los demás, la aplicación obtiene antes el enlace directo con yt-dlp, normalmente en 360p porque usa un único archivo con audio y vídeo. Si no hay ningún reproductor instalado, abre el vídeo en el navegador.
+- La ventana puede quedarse abierta mientras trabajas, y una nueva búsqueda la reutiliza.
+ 
+Los enlaces de YouTube escritos sin `https://` (como `youtu.be/abc`) se reconocen como URL, no como búsqueda.
  
 ### Botones
  
@@ -138,12 +152,14 @@ Se abre con el botón de engranaje. Los ajustes se guardan en `~/.config/qt-dlp/
 | Preguntar la carpeta en cada descarga | no | Abre un selector de carpeta cada vez que pulsas *Añadir*. |
 | Incrustar metadatos | sí | |
 | Incrustar miniatura | no | |
+| Guardar la carátula como cover.jpg | no | Solo en el modo álbum: al terminar, guarda `cover.jpg` en la carpeta del disco. Es la misma imagen que se incrusta en las pistas, así que sale cuadrada si la opción de recorte está activada. |
 | Recortar la miniatura a cuadrada en audio | sí | Solo en descargas de audio con miniatura incrustada (incluido el modo álbum). Recorta el centro de la imagen; si ya es cuadrada, no la toca. |
 | Incrustar subtítulos (es, en) | no | |
 | Quitar patrocinios (SponsorBlock) | no | Elimina los segmentos de tipo *sponsor*. |
 | Descargar listas completas | no | Si una URL es una lista de reproducción, descarga todos sus vídeos. |
 | Plantilla de nombre | `%(title)s [%(id)s].%(ext)s` | [Plantilla de salida de yt-dlp](https://github.com/yt-dlp/yt-dlp#output-template). |
 | Argumentos extra de yt-dlp | (vacío) | Se añaden tal cual a la línea de comandos, por ejemplo `--limit-rate 2M`. |
+| Reproductor de las búsquedas | (vacío) | Comando del reproductor, con argumentos si quieres (`mpv --fs`). Vacío = automático. |
 | Carpeta temporal | Descargas | Ver el apartado *Carpetas*. |
  
 ## Solución de problemas
@@ -161,5 +177,3 @@ Descarga solo contenido que tengas derecho a descargar y respeta los términos d
  
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp), que hace todo el trabajo pesado.
 - [Qt](https://www.qt.io/) y [PyQt6](https://www.riverbankcomputing.com/software/pyqt/).
- 
-Claude ha terminado la respuesta
