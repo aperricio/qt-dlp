@@ -8,6 +8,7 @@ import json
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 from collections import deque
 from pathlib import Path
@@ -15,7 +16,8 @@ from urllib.parse import parse_qs, urlparse
 
 from PyQt6.QtCore import (QObject, QProcess, QSettings, QStandardPaths, Qt,
                           QTimer, QUrl, pyqtSignal)
-from PyQt6.QtGui import QDesktopServices, QFontDatabase, QIcon
+from PyQt6.QtGui import QDesktopServices, QFontDatabase, QIcon, QPixmap
+from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
                              QDialogButtonBox, QFileDialog, QFormLayout,
                              QHBoxLayout, QHeaderView, QLabel, QLineEdit,
@@ -45,6 +47,11 @@ ALBUM_TEMPLATE = "%(playlist_title)s/%(playlist_index)02d - %(title)s.%(ext)s"
 # Recorte central a cuadrado: 1280x720 -> 720x720 (una imagen ya cuadrada no cambia)
 SQUARE_PPA = 'ThumbnailsConvertor+FFmpeg_o:-c:v mjpeg -vf crop="\'min(iw,ih)\':\'min(iw,ih)\'"'
 ALBUM_ID = re.compile(r"OLAK5uy_[\w-]+")
+# Búsqueda: reproductores que abren URLs de YouTube por sí solos (usan yt-dlp)
+PLAYERS = ["mpv", "haruna", "celluloid", "vlc", "smplayer"]
+MPV_FAMILY = {"mpv", "haruna", "celluloid"}
+SEARCH_COUNT = 15
+THUMB_URL = "https://i.ytimg.com/vi/{id}/mqdefault.jpg"
 CHECKS = [
     ("ask_dest", "Preguntar la carpeta en cada descarga"),
     ("embed_metadata", "Incrustar metadatos"),
@@ -85,6 +92,25 @@ def album_url(token):
     return f"https://music.youtube.com/playlist?list={ids[0]}" if ids else None
 
 
+def as_url(token, album_mode=False):
+    """URL a partir de lo escrito (acepta youtube.com/... sin https://) o None."""
+    if token.startswith(("http://", "https://")):
+        return token
+    if re.match(r"(www\.|m\.|music\.)?(youtube\.com|youtube-nocookie\.com|youtu\.be)/", token):
+        return "https://" + token
+    if album_mode and ALBUM_ID.fullmatch(token):
+        return token
+    return None
+
+
+def fmt_duration(seconds):
+    if not seconds:
+        return "—"
+    hours, rest = divmod(int(seconds), 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
+
+
 class Config:
     def __init__(self):
         self.s = QSettings("qt-dlp", "Config")
@@ -96,7 +122,7 @@ class Config:
             "preferred_browser": "firefox", "max_parallel": 2, "ask_dest": False,
             "embed_metadata": True, "embed_thumbnail": False, "square_thumb": True, "album_cover": False,
             "embed_subs": False, "sponsorblock": False, "playlists": False,
-            "template": "%(title)s [%(id)s].%(ext)s", "extra": "",
+            "template": "%(title)s [%(id)s].%(ext)s", "extra": "", "player": "",
             "dest": desktop, "temp": downloads,
         }
 
@@ -359,6 +385,10 @@ class SettingsDialog(QDialog):
         self.extra.setPlaceholderText("p. ej. --limit-rate 2M")
         form.addRow("Argumentos extra de yt-dlp:", self.extra)
 
+        self.player = QLineEdit(cfg.get("player"))
+        self.player.setPlaceholderText("vacío = automático (mpv, haruna, celluloid, vlc, smplayer)")
+        form.addRow("Reproductor de las búsquedas:", self.player)
+
         self.temp = QLineEdit(cfg.get("temp"))
         self.temp.setPlaceholderText("vacío = descargar directamente en el destino")
         self.temp.setToolTip("Aquí van los archivos parciales (.part) y el procesado; "
@@ -388,6 +418,7 @@ class SettingsDialog(QDialog):
             self.cfg.set(key, box.isChecked())
         self.cfg.set("template", self.template.text().strip() or self.cfg.defaults["template"])
         self.cfg.set("extra", self.extra.text().strip())
+        self.cfg.set("player", self.player.text().strip())
         self.cfg.set("temp", self.temp.text().strip())
         self.accept()
 
@@ -479,6 +510,240 @@ class FormatsDialog(QDialog):
             self.info.setText("Elige un solo formato, o uno de vídeo y uno de audio.")
 
 
+class SearchDialog(QDialog):
+    """Resultados de una búsqueda en YouTube: vista previa, reproducir o añadir a la lista."""
+
+    def __init__(self, main, query):
+        super().__init__(main)
+        self.main, self.cfg = main, main.cfg
+        self.proc, self.buf = None, ""
+        self.cache, self.pending, self.current_id = {}, set(), None
+        self.net = QNetworkAccessManager(self)
+        self.net.finished.connect(self.on_thumb)
+        self.setWindowTitle("Buscar en YouTube")
+        self.resize(940, 470)
+
+        outer = QVBoxLayout(self)
+        top = QHBoxLayout()
+        self.query = QLineEdit()
+        self.query.returnPressed.connect(self.run_search)
+        go = QPushButton(QIcon.fromTheme("edit-find"), "Buscar")
+        go.clicked.connect(self.run_search)
+        top.addWidget(self.query, 1)
+        top.addWidget(go)
+        outer.addLayout(top)
+
+        body = QHBoxLayout()
+        left = QVBoxLayout()
+        self.preview = QLabel("Selecciona un resultado")
+        self.preview.setFixedSize(320, 180)
+        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview.setFrameShape(QLabel.Shape.StyledPanel)
+        self.info = QLabel()
+        self.info.setTextFormat(Qt.TextFormat.PlainText)
+        self.info.setWordWrap(True)
+        self.info.setFixedWidth(320)
+        left.addWidget(self.preview)
+        left.addWidget(self.info)
+        left.addStretch()
+        body.addLayout(left)
+
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["Título", "Canal", "Duración"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setSelectionMode(QTreeWidget.SelectionMode.ExtendedSelection)
+        header = self.tree.header()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for col, width in ((1, 150), (2, 70)):
+            header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+            self.tree.setColumnWidth(col, width)
+        self.tree.itemSelectionChanged.connect(self.on_select)
+        self.tree.itemDoubleClicked.connect(lambda *_: self.add_selected())
+        self.tree.setToolTip("Doble clic: añadir a la lista de descargas")
+        body.addWidget(self.tree, 1)
+        outer.addLayout(body, 1)
+
+        bottom = QHBoxLayout()
+        self.status = QLabel("")
+        play = QPushButton(QIcon.fromTheme("media-playback-start"), "Reproducir")
+        play.clicked.connect(self.play)
+        add = QPushButton(QIcon.fromTheme("list-add"), "Añadir a la lista")
+        add.clicked.connect(self.add_selected)
+        close = QPushButton(QIcon.fromTheme("window-close"), "Cerrar")
+        close.clicked.connect(self.close)
+        for w, stretch in ((self.status, 1), (play, 0), (add, 0), (close, 0)):
+            bottom.addWidget(w, stretch)
+        outer.addLayout(bottom)
+        self.search(query)
+
+    # ---------- búsqueda ----------
+    def run_search(self):
+        self.search(self.query.text())
+
+    def search(self, query):
+        query = query.strip()
+        self.query.setText(query)
+        if not query:
+            return
+        if self.proc is not None and self.proc.state() != QProcess.ProcessState.NotRunning:
+            self.proc.kill()
+        self.tree.clear()
+        self.current_id, self.buf = None, ""
+        self.preview.setPixmap(QPixmap())
+        self.preview.setText("Selecciona un resultado")
+        self.info.clear()
+        self.status.setText("Buscando…")
+        proc = QProcess(self)
+        self.proc = proc
+        proc.readyReadStandardOutput.connect(lambda: self.on_output(proc))
+        proc.finished.connect(lambda code, _s: self.on_finished(proc, code))
+        proc.errorOccurred.connect(
+            lambda err: self.on_failed(proc) if err == QProcess.ProcessError.FailedToStart else None)
+        proc.start("yt-dlp", ["--flat-playlist", "--dump-json", "--no-warnings",
+                              f"ytsearch{SEARCH_COUNT}:{query}"])
+
+    def shutdown(self):
+        if self.proc is not None and self.proc.state() != QProcess.ProcessState.NotRunning:
+            self.proc.kill()
+            self.proc.waitForFinished(500)
+
+    def on_failed(self, proc):
+        if proc is self.proc:
+            self.status.setText("No se pudo ejecutar yt-dlp")
+
+    def on_output(self, proc):
+        if proc is not self.proc:
+            return
+        self.buf += bytes(proc.readAllStandardOutput()).decode("utf-8", "replace")
+        *lines, self.buf = self.buf.split("\n")
+        for line in lines:
+            try:
+                self.add_entry(json.loads(line))
+            except ValueError:
+                continue
+
+    def add_entry(self, entry):
+        vid = entry.get("id")
+        if not vid:
+            return
+        data = {"id": vid, "title": entry.get("title") or vid,
+                "channel": entry.get("channel") or entry.get("uploader") or "",
+                "duration": entry.get("duration"),
+                "url": f"https://www.youtube.com/watch?v={vid}"}
+        item = QTreeWidgetItem([data["title"], data["channel"], fmt_duration(data["duration"])])
+        item.setData(0, ROLE, data)
+        self.tree.addTopLevelItem(item)
+        if self.tree.topLevelItemCount() == 1:
+            self.tree.setCurrentItem(item)
+
+    def on_finished(self, proc, code):
+        if proc is not self.proc:
+            return
+        count = self.tree.topLevelItemCount()
+        if count:
+            self.status.setText(f"{count} resultados")
+        elif code != 0:
+            err = bytes(proc.readAllStandardError()).decode("utf-8", "replace").strip()
+            self.status.setText("Error en la búsqueda: " + (err.splitlines() or ["desconocido"])[-1][:200])
+        else:
+            self.status.setText("Sin resultados")
+
+    # ---------- vista previa ----------
+    def on_select(self):
+        items = self.tree.selectedItems()
+        if not items:
+            return
+        data = items[0].data(0, ROLE)
+        self.current_id = data["id"]
+        self.info.setText(f"{data['title']}\n{data['channel']} · {fmt_duration(data['duration'])}")
+        self.show_thumb(data["id"])
+
+    def show_thumb(self, vid):
+        if vid in self.cache:
+            pix = self.cache[vid]
+            if pix is None:
+                self.preview.setPixmap(QPixmap())
+                self.preview.setText("(sin vista previa)")
+            else:
+                self.preview.setPixmap(pix)
+            return
+        self.preview.setPixmap(QPixmap())
+        self.preview.setText("Cargando…")
+        if vid in self.pending:
+            return
+        self.pending.add(vid)
+        request = QNetworkRequest(QUrl(THUMB_URL.format(id=vid)))
+        request.setAttribute(QNetworkRequest.Attribute.RedirectPolicyAttribute,
+                             QNetworkRequest.RedirectPolicy.NoLessSafeRedirectPolicy)
+        self.net.get(request).setProperty("vid", vid)
+
+    def on_thumb(self, reply):
+        vid = reply.property("vid")
+        pix = QPixmap()
+        ok = (reply.error() == QNetworkReply.NetworkError.NoError
+              and pix.loadFromData(reply.readAll()))
+        self.cache[vid] = pix.scaled(
+            320, 180, Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation) if ok else None
+        self.pending.discard(vid)
+        reply.deleteLater()
+        if vid == self.current_id:
+            self.show_thumb(vid)
+
+    # ---------- acciones ----------
+    def add_selected(self):
+        items = self.tree.selectedItems()
+        if not items:
+            self.status.setText("Selecciona algún resultado")
+            return
+        urls = [i.data(0, ROLE)["url"] for i in items]
+        if self.main.queue_urls(urls):
+            self.status.setText(f"{len(urls)} añadida(s) a la lista · perfil: "
+                                f"{self.main.preset.currentText()}")
+
+    def find_player(self):
+        custom = self.cfg.get("player").strip()
+        for name in ([custom] if custom else PLAYERS):
+            cmd = shlex.split(name)
+            if cmd and shutil.which(cmd[0]):
+                return cmd
+        return None
+
+    def play(self):
+        items = self.tree.selectedItems()
+        if not items:
+            self.status.setText("Selecciona algún resultado")
+            return
+        url = items[0].data(0, ROLE)["url"]
+        cmd = self.find_player()
+        if not cmd:
+            QDesktopServices.openUrl(QUrl(url))
+            self.status.setText("No encuentro ningún reproductor: lo abro en el navegador")
+        elif Path(cmd[0]).name in MPV_FAMILY:
+            self.launch(cmd + [url])
+        else:  # reproductores que no entienden YouTube: se les pasa el enlace directo
+            self.status.setText(f"Obteniendo el enlace directo para {Path(cmd[0]).name}…")
+            proc = QProcess(self)
+            proc.finished.connect(lambda code, _s: self.on_resolved(proc, code, cmd))
+            proc.start("yt-dlp", ["-g", "-f", "b/w", "--no-playlist", url])
+
+    def on_resolved(self, proc, code, cmd):
+        lines = bytes(proc.readAllStandardOutput()).decode("utf-8", "replace").split()
+        proc.deleteLater()
+        if code == 0 and lines:
+            self.launch(cmd + [lines[0]])
+        else:
+            self.status.setText("No se pudo obtener el enlace de reproducción")
+
+    def launch(self, cmd):
+        try:
+            subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.status.setText("Reproduciendo con " + Path(cmd[0]).name)
+        except OSError as exc:
+            self.status.setText(f"No se pudo lanzar {cmd[0]}: {exc}")
+
+
 class LogDialog(QDialog):
     """Salida completa de yt-dlp para una descarga (útil para diagnosticar errores)."""
 
@@ -538,6 +803,7 @@ class MainWindow(QMainWindow):
         self.cfg = Config()
         self.jobs, self.items = [], {}
         self.custom_idx, self.closing = None, False
+        self.search_dialog = None
         self.setWindowTitle("qt-dlp")
         self.setWindowIcon(QIcon(str(ICON)) if ICON.exists() else QIcon.fromTheme("download"))
         self.setMinimumSize(720, 400)
@@ -564,7 +830,7 @@ class MainWindow(QMainWindow):
 
         row = QHBoxLayout()
         self.url = QLineEdit()
-        self.url.setPlaceholderText("Pega una o varias URLs…")
+        self.url.setPlaceholderText("Pega una o varias URLs, o escribe una búsqueda…")
         self.url.setClearButtonEnabled(True)
         self.url.returnPressed.connect(self.add_urls)
         add = QPushButton(QIcon.fromTheme("list-add"), "Añadir")
@@ -635,20 +901,38 @@ class MainWindow(QMainWindow):
 
     # ---------- cola ----------
     def add_urls(self):
+        """URLs -> a la lista; cualquier otro texto -> búsqueda en YouTube."""
+        text = self.url.text().strip()
         album_mode = self.preset.currentIndex() == self.album_idx
-        urls = [u for u in self.url.text().split()
-                if u.startswith(("http://", "https://"))
-                or (album_mode and ALBUM_ID.fullmatch(u))]
-        if not urls:
-            self.statusBar().showMessage("No hay ninguna URL válida", 4000)
-            return
+        urls = [u for u in (as_url(t, album_mode) for t in text.split()) if u]
+        if urls:
+            if self.queue_urls(urls):
+                self.url.clear()
+        elif text:
+            self.open_search(text)
+            self.url.clear()
+        else:
+            self.statusBar().showMessage("Escribe una URL o una búsqueda", 4000)
+
+    def open_search(self, query):
+        if self.search_dialog is None:
+            self.search_dialog = SearchDialog(self, query)
+        else:
+            self.search_dialog.search(query)
+        self.search_dialog.show()
+        self.search_dialog.raise_()
+        self.search_dialog.activateWindow()
+
+    def queue_urls(self, urls):
+        """Añade URLs a la lista con el perfil actual (False si se cancela la carpeta)."""
+        album_mode = self.preset.currentIndex() == self.album_idx
         args = self.preset.currentData()
         profile = self.preset.currentText()
         dest = self.cfg.get("dest")
         if self.cfg.get("ask_dest"):
             dest = QFileDialog.getExistingDirectory(self, "¿Dónde guardar?", dest)
             if not dest:
-                return
+                return False
         for url in urls:
             album = False
             if album_mode and (canonical := album_url(url)):
@@ -668,8 +952,8 @@ class MainWindow(QMainWindow):
             self.jobs.append(job)
             self.items[job] = (item, bar, actions)
             self.refresh(job)
-        self.url.clear()
         self.update_status()
+        return True
 
     def pump(self):
         if self.closing:
@@ -816,6 +1100,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.closing = True
+        if self.search_dialog is not None:
+            self.search_dialog.shutdown()
         self.cfg.s.setValue("geometry", self.saveGeometry())
         for job in self.jobs:
             job.cancelled = True
